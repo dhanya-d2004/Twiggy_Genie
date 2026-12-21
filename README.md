@@ -1,0 +1,127 @@
+# Twiggy & Genie 🍽️✨
+
+An AI-first food ordering platform for 6 Indian cities (**Bengaluru, Mumbai, Delhi, Hyderabad, Chennai, Pune**), built with:
+- **FastAPI Commerce API** (`/api/*`)
+- **Remote MCP Server** (`/mcp`, Streamable HTTP via official `mcp` Python SDK 2.x)
+- **Genie AI Agent** (`/api/chat`, LangGraph + Gemini, acting as a real MCP client)
+- **Order Status Simulator** (live SSE updates)
+- **React + TypeScript + Tailwind Web App**
+- **PostgreSQL on Neon** (SQLAlchemy 2 async + `asyncpg`)
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete system design, data model, guardrails, and known limits.
+
+---
+
+## Quick Start (Local)
+
+### 1. Configure Environment
+Copy `.env.example` to `.env` and fill in your values:
+```bash
+cp .env.example .env
+```
+Required variables:
+- `DATABASE_URL` — PostgreSQL (Neon) connection string
+- `GEMINI_API_KEY` — Gemini API key for Genie chat
+- `BASE_URL` — e.g. `http://localhost:8000`
+- `LLM_MODEL` / `LLM_FALLBACK_MODEL` — defaults to `gemini-2.5-flash` / `gemini-2.5-flash-lite`
+- `SIM_SPEED` — compresses order lifecycle minutes into seconds (default `10`)
+- `TEST_CLOCK` — optional ISO-8601 UTC timestamp for deterministic open-hours testing
+
+### 2. Install Backend Dependencies & Seed Neon Postgres
+```bash
+pip install -r backend/requirements.txt
+python scripts/seed.py
+```
+`scripts/seed.py` is idempotent and loads all **120 restaurants** (`R001`–`R120`) and **3,000 dishes** (`D0001`–`D3000`) from `data/`.
+
+### 3. Build Frontend & Run Server
+```bash
+cd frontend
+npm install
+npm run build
+cd ..
+uvicorn backend.app.main:app --host 0.0.0.0 --port 8000
+```
+Visit `http://localhost:8000` for the web app, `/docs` for OpenAPI docs, `/health` for health checks, and `/mcp` for the remote MCP server.
+
+For frontend hot reload during dev:
+```bash
+cd frontend && npm run dev
+```
+(Proxies `/api` and `/mcp` to `http://localhost:8000`.)
+
+---
+
+## Automated Test Token & MCP Endpoint
+
+### Get a Test Bearer Token
+```bash
+curl -X POST http://localhost:8000/api/eval/token \
+  -H "Content-Type: application/json" \
+  -d '{"diet": "veg", "allergens": ["peanut"], "city": "Bengaluru", "budget": 500}'
+```
+Returns:
+```json
+{ "token": "..." }
+```
+Use it as `Authorization: Bearer <token>` on `/mcp` and all `/api/*` endpoints.
+
+### MCP Tools Exposed at `/mcp`
+1. `search_restaurants`
+2. `get_menu`
+3. `add_to_cart`
+4. `view_cart`
+5. `preview_order` (returns single-use 5-min `confirmation_id`)
+6. `place_order` (requires valid `confirmation_id`; above ₹2,000 requires a second ID)
+7. `track_order`
+8. `cancel_order` (allowed only in `PLACED` or `ACCEPTED`)
+
+### Connect Claude Desktop (via `mcp-remote`)
+```json
+{
+  "mcpServers": {
+    "twiggy": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-remote",
+        "https://YOUR_HOST/mcp",
+        "--header",
+        "Authorization:${AUTH}"
+      ],
+      "env": {
+        "AUTH": "Bearer YOUR_TOKEN"
+      }
+    }
+  }
+}
+```
+You can also create and revoke personal MCP tokens from the **Connect Assistant** screen in the web app.
+
+---
+
+## Running Tests (No LLM Required)
+```bash
+pytest backend/tests -v
+```
+Tests cover the full diet matrix (`veg`, `jain`, `eggetarian`, `nonveg`), allergen synonyms, unknown allergen fail-closed refusal, constraint monotonicity, overnight IST opening hours, closed restaurants, confirmation ID expiry/reuse/cart-change/cross-user traps, ₹2,000 high-value reconfirmation, and prompt-injection stripping.
+
+---
+
+## Running Evals (M6)
+Start the server with `GEMINI_API_KEY` set, then run:
+```bash
+python evals/run.py --base-url http://localhost:8000 --limit 25
+```
+Generates `evals/results.json` and `evals/report.md`. Paste the generated table below after running against your live key:
+
+> _Eval run pending: set `GEMINI_API_KEY` in `.env`, start the server, and run `python evals/run.py --limit 25` to record real numbers for your commit and model._
+
+---
+
+## Docker
+```bash
+docker compose up --build
+```
+Single multi-stage Dockerfile builds the React SPA with Node 22, installs Python dependencies into `python:3.12-slim`, idempotently seeds Postgres on startup, and serves everything on port `8000`.
+

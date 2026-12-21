@@ -1,0 +1,226 @@
+import type {
+  CartResult,
+  DietType,
+  OrderDetail,
+  OrderListItem,
+  PreviewData,
+  Profile,
+  TokenInfo,
+} from './types';
+
+async function parseError(res: Response): Promise<string> {
+  try {
+    const data = await res.json();
+    if (typeof data?.detail === 'string') return data.detail;
+    if (data?.detail?.message) return data.detail.message;
+    if (data?.message) return data.message;
+  } catch {
+    // ignore
+  }
+  return `Request failed (${res.status})`;
+}
+
+export const api = {
+  async me(): Promise<Profile | null> {
+    const res = await fetch('/api/auth/me', { credentials: 'include' });
+    if (res.status === 401) return null;
+    if (!res.ok) throw new Error(await parseError(res));
+    return res.json();
+  },
+
+  async signup(payload: {
+    email: string;
+    password: string;
+    diet: DietType;
+    allergens: string[];
+    budget: number;
+    city: string;
+    address: string;
+  }): Promise<Profile> {
+    const res = await fetch('/api/auth/signup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error(await parseError(res));
+    return res.json();
+  },
+
+  async login(email: string, password: string): Promise<Profile> {
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ email, password }),
+    });
+    if (!res.ok) throw new Error(await parseError(res));
+    return res.json();
+  },
+
+  async logout(): Promise<void> {
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
+  },
+
+  async updateProfile(payload: Partial<{
+    diet: DietType;
+    allergens: string[];
+    budget: number;
+    city: string;
+    address: string;
+  }>): Promise<Profile> {
+    const res = await fetch('/api/profile', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error(await parseError(res));
+    return res.json();
+  },
+
+  async getCart(): Promise<CartResult> {
+    const res = await fetch('/api/cart/items', { credentials: 'include' });
+    if (!res.ok) throw new Error(await parseError(res));
+    return res.json();
+  },
+
+  async updateCartItem(dish_id: string, quantity: number, mode: 'add' | 'set' = 'set'): Promise<CartResult> {
+    const res = await fetch('/api/cart/items', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ dish_id, quantity, mode }),
+    });
+    if (!res.ok) throw new Error(await parseError(res));
+    return res.json();
+  },
+
+  async clearCart(): Promise<CartResult> {
+    const res = await fetch('/api/cart/items', { method: 'DELETE', credentials: 'include' });
+    if (!res.ok) throw new Error(await parseError(res));
+    return res.json();
+  },
+
+  async previewOrder(): Promise<PreviewData> {
+    const res = await fetch('/api/orders/preview', { method: 'POST', credentials: 'include' });
+    if (!res.ok) throw new Error(await parseError(res));
+    return res.json();
+  },
+
+  async listOrders(): Promise<OrderListItem[]> {
+    const res = await fetch('/api/orders', { credentials: 'include' });
+    if (!res.ok) throw new Error(await parseError(res));
+    return res.json();
+  },
+
+  async getOrder(orderId: string): Promise<OrderDetail> {
+    const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}`, { credentials: 'include' });
+    if (!res.ok) throw new Error(await parseError(res));
+    return res.json();
+  },
+
+  async cancelOrder(orderId: string): Promise<OrderDetail> {
+    const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/cancel`, {
+      method: 'POST',
+      credentials: 'include',
+    });
+    if (!res.ok) throw new Error(await parseError(res));
+    return res.json();
+  },
+
+  async listTokens(): Promise<TokenInfo[]> {
+    const res = await fetch('/api/auth/tokens', { credentials: 'include' });
+    if (!res.ok) throw new Error(await parseError(res));
+    return res.json();
+  },
+
+  async createToken(label: string): Promise<{ id: number; label: string | null; token: string; expires_at: string }> {
+    const res = await fetch('/api/auth/tokens', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ label, ttl_days: 30 }),
+    });
+    if (!res.ok) throw new Error(await parseError(res));
+    return res.json();
+  },
+
+  async revokeToken(id: number): Promise<void> {
+    const res = await fetch(`/api/auth/tokens/${id}`, {
+      method: 'DELETE',
+      credentials: 'include',
+    });
+    if (!res.ok) throw new Error(await parseError(res));
+  },
+
+  async resetChat(thread_id: string): Promise<void> {
+    await fetch('/api/chat/reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ message: 'reset', thread_id }),
+    });
+  },
+};
+
+export interface SSEEvent {
+  event: string;
+  data: Record<string, unknown>;
+}
+
+/**
+ * Read POST /api/chat SSE stream with fetch (EventSource cannot send POST requests).
+ */
+export async function streamChat(
+  message: string,
+  threadId: string,
+  onEvent: (ev: SSEEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await fetch('/api/chat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ message, thread_id: threadId }),
+    signal,
+  });
+
+  if (!res.ok || !res.body) {
+    throw new Error(await parseError(res));
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const blocks = buffer.split('\n\n');
+    buffer = blocks.pop() ?? '';
+
+    for (const block of blocks) {
+      const lines = block.split('\n');
+      let eventName = 'message';
+      let dataStr = '';
+      for (const line of lines) {
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataStr += line.slice(5).trim();
+        }
+      }
+      if (!dataStr) continue;
+      try {
+        const parsed = JSON.parse(dataStr);
+        onEvent({ event: eventName, data: parsed });
+      } catch {
+        // ignore malformed chunk
+      }
+    }
+  }
+}
+

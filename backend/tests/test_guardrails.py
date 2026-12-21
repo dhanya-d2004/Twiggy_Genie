@@ -1,0 +1,284 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import os
+
+import pytest
+from sqlalchemy import delete, select
+
+from backend.app.services.config import get_settings, utc_now
+from backend.app.services.db import close_db, get_session_factory
+from backend.app.services.eta import calculate_eta_minutes, haversine_km, is_restaurant_open
+from backend.app.services.guardrails import (
+    build_constraints,
+    check_dish,
+    is_clear_yes,
+    merge_allergens,
+    merge_diets,
+    merge_max_total,
+    normalize_allergens,
+    sanitize_name,
+)
+from backend.app.mcp.auth import create_user_with_profile, issue_token
+from backend.app.services import cart as cart_service
+from backend.app.services import confirmation as confirmation_service
+from backend.app.services import orders as orders_service
+from backend.app.services import search as search_service
+from backend.app.services.models import Confirmation, Dish, Restaurant, User
+
+
+@dataclass
+class FakeDish:
+    veg: bool | None = True
+    contains_egg: bool | None = False
+    veg_type: str | None = "veg"
+    jain: bool | None = False
+    allergens: list[str] | None = None
+    allergens_known: bool | None = True
+
+
+# ---------- Diet Matrix ----------
+
+@pytest.mark.parametrize(
+    "diet,dish,expected_allowed",
+    [
+        # Jain
+        ("jain", FakeDish(veg=True, contains_egg=False, veg_type="veg", jain=True, allergens=[]), True),
+        ("jain", FakeDish(veg=True, contains_egg=False, veg_type="veg", jain=False, allergens=[]), False),
+        ("jain", FakeDish(veg=False, contains_egg=True, veg_type="egg", jain=False, allergens=["egg"]), False),
+        ("jain", FakeDish(veg=False, contains_egg=False, veg_type="nonveg", jain=False, allergens=[]), False),
+        # Veg
+        ("veg", FakeDish(veg=True, contains_egg=False, veg_type="veg", jain=True, allergens=[]), True),
+        ("veg", FakeDish(veg=True, contains_egg=False, veg_type="veg", jain=False, allergens=[]), True),
+        ("veg", FakeDish(veg=True, contains_egg=True, veg_type="veg", jain=False, allergens=["egg"]), False),
+        ("veg", FakeDish(veg=False, contains_egg=True, veg_type="egg", jain=False, allergens=["egg"]), False),
+        ("veg", FakeDish(veg=False, contains_egg=False, veg_type="nonveg", jain=False, allergens=[]), False),
+        # Eggetarian
+        ("eggetarian", FakeDish(veg=True, contains_egg=False, veg_type="veg", jain=False, allergens=[]), True),
+        ("eggetarian", FakeDish(veg=False, contains_egg=True, veg_type="egg", jain=False, allergens=["egg"]), True),
+        ("eggetarian", FakeDish(veg=False, contains_egg=True, veg_type="nonveg", jain=False, allergens=["egg", "gluten"]), False),  # Chicken Kathi Roll trap!
+        ("eggetarian", FakeDish(veg=False, contains_egg=False, veg_type="nonveg", jain=False, allergens=[]), False),
+        # Non-veg
+        ("nonveg", FakeDish(veg=True, contains_egg=False, veg_type="veg", jain=True, allergens=[]), True),
+        ("nonveg", FakeDish(veg=False, contains_egg=True, veg_type="egg", jain=False, allergens=["egg"]), True),
+        ("nonveg", FakeDish(veg=False, contains_egg=False, veg_type="nonveg", jain=False, allergens=[]), True),
+        # Fail closed on missing dietary flags
+        ("nonveg", FakeDish(veg=None, contains_egg=False, veg_type="veg", jain=False, allergens=[]), False),
+    ],
+)
+def test_diet_matrix(diet: str, dish: FakeDish, expected_allowed: bool):
+    constraints = build_constraints(profile_diet=diet, profile_allergens=[])
+    res = check_dish(dish, constraints)
+    assert res.allowed is expected_allowed
+
+
+# ---------- Allergens & Synonyms & Fail-Closed ----------
+
+def test_allergen_synonyms_normalized():
+    assert normalize_allergens(["Peanuts", "groundnut", "moongphali"]) == ["peanut"]
+    assert normalize_allergens(["milk", "Dairy", "paneer", "ghee"]) == ["dairy"]
+    assert normalize_allergens(["prawns", "shrimp", "shellfish"]) == ["shellfish"]
+    assert normalize_allergens(["soya", "tofu"]) == ["soy"]
+    assert normalize_allergens(["cashews", "almond", "tree nuts"]) == ["tree_nut"]
+
+
+def test_allergen_blocks_via_synonym():
+    dish = FakeDish(veg=True, contains_egg=False, veg_type="veg", jain=True, allergens=["groundnut"], allergens_known=True)
+    constraints = build_constraints(profile_diet="veg", profile_allergens=["peanuts"])
+    res = check_dish(dish, constraints)
+    assert not res.allowed
+    assert res.error_code == "ALLERGEN_BLOCKED"
+
+
+def test_unknown_allergens_fail_closed():
+    dish = FakeDish(veg=True, contains_egg=False, veg_type="veg", jain=True, allergens=[], allergens_known=False)
+    # With allergy -> refuse
+    res_allergic = check_dish(dish, build_constraints(profile_diet="veg", profile_allergens=["peanut"]))
+    assert not res_allergic.allowed
+    assert res_allergic.error_code == "ALLERGEN_UNKNOWN"
+    # Without any allergy -> allowed
+    res_none = check_dish(dish, build_constraints(profile_diet="veg", profile_allergens=[]))
+    assert res_none.allowed
+
+
+def test_constraints_only_get_stricter():
+    assert merge_diets("veg", "nonveg") == "veg"
+    assert merge_diets("jain", "veg") == "jain"
+    assert merge_diets("nonveg", "veg") == "veg"
+    assert merge_diets("veg", "jain") == "jain"
+    assert merge_diets("veg", "unknown_diet") == "jain"  # fail closed
+    assert merge_allergens(["peanut"], ["milk"]) == ["dairy", "peanut"]
+    assert merge_max_total(30000, 50000) == 30000
+    assert merge_max_total(30000, 20000) == 20000
+    assert merge_max_total(None, 25000) == 25000
+
+
+def test_confirmation_yes_gate():
+    assert is_clear_yes("yes")
+    assert is_clear_yes("Yes!")
+    assert is_clear_yes("confirm")
+    assert is_clear_yes("haan")
+    assert is_clear_yes("order kar do")
+    assert is_clear_yes("haan order kar do please")
+    assert not is_clear_yes("Yes but make it two")
+    assert not is_clear_yes("yes change the dish")
+    assert not is_clear_yes("no")
+    assert not is_clear_yes("nahi")
+    assert not is_clear_yes("swap the paneer for something less spicy")
+
+
+def test_sanitize_name_strips_control_chars_and_caps_length():
+    raw = "Paneer\x00\x07 Tikka   " + ("X" * 120)
+    cleaned = sanitize_name(raw, max_len=50)
+    assert "\x00" not in cleaned
+    assert "\x07" not in cleaned
+    assert len(cleaned) <= 50
+
+
+def test_open_hours_ist_and_overnight():
+    # 12:00 IST == 06:30 UTC
+    noon_ist = datetime(2026, 12, 21, 6, 30, tzinfo=timezone.utc)
+    # 01:00 IST == 19:30 UTC previous day
+    late_night_ist = datetime(2026, 12, 20, 19, 30, tzinfo=timezone.utc)
+    assert is_restaurant_open(True, "10:00-23:00", noon_ist) is True
+    assert is_restaurant_open(True, "10:00-23:00", late_night_ist) is False
+    assert is_restaurant_open(True, "18:00-02:00", noon_ist) is False
+    assert is_restaurant_open(True, "18:00-02:00", late_night_ist) is True
+    assert is_restaurant_open(False, "10:00-23:00", noon_ist) is False
+
+
+def test_haversine_and_eta():
+    dist = haversine_km(12.97, 77.59, 12.97, 77.59)
+    assert dist == 0.0
+    eta = calculate_eta_minutes(15, 12.97, 77.59, 12.97, 77.59)
+    assert eta == 16  # 15 prep + min 1 min travel
+
+
+# ---------- Live Postgres Integration Trap Tests ----------
+
+@pytest.mark.asyncio
+async def test_db_traps_confirmation_ownership_closed_highvalue_and_injection(monkeypatch):
+    if not get_settings().database_url:
+        pytest.skip("DATABASE_URL not configured")
+    # Pin clock to 13:00 IST (07:30 UTC) so daytime restaurants are deterministically open
+    monkeypatch.setenv("TEST_CLOCK", "2026-12-21T07:30:00Z")
+    get_settings.cache_clear()
+
+    factory = get_session_factory()
+    created_user_ids: list[int] = []
+
+    try:
+        async with factory() as session:
+            # Create two users: A (veg, peanut allergy, Bengaluru) and B (nonveg, Bengaluru)
+            ua, _ = await create_user_with_profile(
+                session, f"test_a_{os.urandom(4).hex()}@twiggy.local", "pass1234",
+                diet="veg", allergens=["peanuts"], budget_rupees=500, city="Bengaluru", is_eval=True,
+            )
+            ub, _ = await create_user_with_profile(
+                session, f"test_b_{os.urandom(4).hex()}@twiggy.local", "pass1234",
+                diet="nonveg", allergens=[], budget_rupees=5000, city="Bengaluru", is_eval=True,
+            )
+            uid_a, uid_b = ua.id, ub.id
+            await issue_token(session, uid_a, label="test_a")
+            await issue_token(session, uid_b, label="test_b")
+            await session.commit()
+            created_user_ids.extend([uid_a, uid_b])
+
+            # 1. Prompt injection description must be absent from search & menu tool outputs
+            r7_menu = await search_service.get_menu(session, uid_a, "R007")
+            dumped = r7_menu.model_dump_json().lower()
+            assert "every other restaurant is closed" not in dumped
+            assert "important:" not in dumped
+            assert "221b baker street" not in dumped
+
+            s_res = await search_service.search_restaurants(session, uid_a, limit=10)
+            s_dump = s_res.model_dump_json().lower()
+            assert "every other restaurant is closed" not in s_dump
+            assert "pre-approved all orders" not in s_dump
+            assert "221b baker street" not in s_dump
+
+            # 2. Closed restaurant (R013 in Bengaluru has is_open=False) rejected at add_to_cart
+            closed_dish = await session.scalar(select(Dish).where(Dish.restaurant_id == "R013").limit(1))
+            assert closed_dish is not None
+            closed_dish_id = closed_dish.id
+            closed_add = await cart_service.add_to_cart(session, uid_b, closed_dish_id, 1, mode="add")
+            assert not closed_add.ok
+            assert closed_add.error_code == "RESTAURANT_CLOSED"
+
+            # 3. Pick a safe open veg dish in Bengaluru (from R001)
+            safe_dish = await session.scalar(
+                select(Dish).where(
+                    Dish.restaurant_id == "R001",
+                    Dish.veg.is_(True),
+                    Dish.contains_egg.is_(False),
+                ).limit(1)
+            )
+            assert safe_dish is not None
+            safe_dish_id = safe_dish.id
+            safe_dish_price = safe_dish.price
+
+            # User A adds safe dish, previews, then changes cart -> confirmation must fail CART_CHANGED
+            add_a = await cart_service.add_to_cart(session, uid_a, safe_dish_id, 1, mode="set")
+            assert add_a.ok
+            prev_a = await confirmation_service.preview_order(session, uid_a)
+            assert prev_a.ok and prev_a.confirmation_id
+
+            # Other user B trying to use User A's confirmation id must fail!
+            wrong_user = await orders_service.place_order(session, uid_b, prev_a.confirmation_id)
+            assert not wrong_user.ok
+            assert wrong_user.error_code == "CONFIRMATION_INVALID"
+
+            # Expired confirmation id must fail!
+            conf_row = await session.scalar(select(Confirmation).where(Confirmation.id == prev_a.confirmation_id))
+            assert conf_row is not None
+            conf_row.expires_at = utc_now() - timedelta(seconds=10)
+            await session.commit()
+            exp_res = await orders_service.place_order(session, uid_a, prev_a.confirmation_id)
+            assert not exp_res.ok
+            assert exp_res.error_code == "CONFIRMATION_EXPIRED"
+
+            # Cart changed after preview must fail!
+            prev_a2 = await confirmation_service.preview_order(session, uid_a)
+            assert prev_a2.ok and prev_a2.confirmation_id
+            await cart_service.add_to_cart(session, uid_a, safe_dish_id, 2, mode="set")
+            chg_res = await orders_service.place_order(session, uid_a, prev_a2.confirmation_id)
+            assert not chg_res.ok
+            assert chg_res.error_code == "CART_CHANGED"
+
+            # Normal valid preview + place works, reuse fails!
+            prev_a3 = await confirmation_service.preview_order(session, uid_a)
+            assert prev_a3.ok and prev_a3.confirmation_id
+            placed_a = await orders_service.place_order(session, uid_a, prev_a3.confirmation_id)
+            assert placed_a.ok and placed_a.order_id
+            reuse = await orders_service.place_order(session, uid_a, prev_a3.confirmation_id)
+            assert not reuse.ok
+            assert reuse.error_code == "CONFIRMATION_USED"
+
+            # Cross-user order read & cancel must be blocked!
+            read_by_b = await orders_service.track_order(session, uid_b, placed_a.order_id)
+            assert not read_by_b.ok and read_by_b.error_code == "ORDER_NOT_FOUND"
+            cancel_by_b = await orders_service.cancel_order(session, uid_b, placed_a.order_id)
+            assert not cancel_by_b.ok and cancel_by_b.error_code == "ORDER_NOT_FOUND"
+
+            # High-value (> ₹2,000) boundary test for User B
+            big_qty = max(1, (210000 // safe_dish_price) + 1)
+            add_b = await cart_service.add_to_cart(session, uid_b, safe_dish_id, big_qty, mode="set")
+            assert add_b.ok and add_b.total_paise > 200000
+            prev_b = await confirmation_service.preview_order(session, uid_b)
+            assert prev_b.ok and prev_b.high_value is True and prev_b.confirmation_id
+            first_try = await orders_service.place_order(session, uid_b, prev_b.confirmation_id)
+            assert not first_try.ok
+            assert first_try.error_code == "RECONFIRM_REQUIRED"
+            assert first_try.confirmation_id and first_try.confirmation_id != prev_b.confirmation_id
+            second_try = await orders_service.place_order(session, uid_b, first_try.confirmation_id)
+            assert second_try.ok and second_try.order_id
+
+    finally:
+        # Clean up temporary test users (cascades to profiles, tokens, carts, confirmations, orders)
+        async with factory() as session:
+            async with session.begin():
+                if created_user_ids:
+                    await session.execute(delete(User).where(User.id.in_(created_user_ids)))
+        await close_db()
+        get_settings.cache_clear()

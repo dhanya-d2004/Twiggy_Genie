@@ -1,0 +1,77 @@
+# Twiggy & Genie — Architecture
+
+## Overview
+
+One FastAPI application hosts:
+1. **Commerce REST API** (`/api/*`)
+2. **Twiggy MCP Server** (`/mcp`, Streamable HTTP via official `mcp` Python SDK 2.x)
+3. **Genie AI Agent** (`/api/chat`, LangGraph state machine acting as a real HTTP MCP client using the logged-in user's bearer token)
+4. **Order Lifecycle Simulator** (background `asyncio` task ticking every 2 seconds with `FOR UPDATE SKIP LOCKED`)
+5. **Built React SPA** (`frontend/dist`, served without intercepting `/api` or `/mcp`)
+
+Backed by **PostgreSQL on Neon** with SQLAlchemy 2 async + `asyncpg`.
+
+```text
+Claude Desktop / Cursor / MCP Inspector          Browser (React + Tailwind)
+                 |                                 chat | cart | orders
+     Streamable HTTP + Bearer                          REST + SSE
+                 v                                         v
++---------------------------- FastAPI app -----------------------------+
+|  /mcp  MCP server  <--- MCP client ---  Genie agent (LangGraph)      |
+|            |                              /api/chat                  |
+|            v                                  v                      |
+|  /api/*  REST  --->  Service layer  <---  Simulator      LLM API     |
+|                      search, cart, guardrails,                       |
+|                      confirmation, orders, eta                       |
++--------------------------------|-------------------------------------+
+                                 v
+                       PostgreSQL (Neon)
+```
+
+## Four Core Design Rules
+
+1. **Single service layer** (`backend/app/services/`): REST routes and MCP tools are thin wrappers over identical Python services so no guardrail can be bypassed through a second door.
+2. **LLM proposes, code decides**: Diet, allergens, opening hours, cart ownership, and order confirmations are strictly enforced in Python and PostgreSQL.
+3. **Monotonic constraints**: Chat turns can only tighten constraints (e.g., adding `"no peanuts"`, switching to `"veg"` today, or lowering `max_total`). Saved profile rules can never be relaxed by chat messages or restaurant data.
+4. **Fail closed**: Missing allergen metadata (when user has any allergy), unknown diet flags, closed restaurants, or expired/reused confirmation IDs always refuse.
+
+## Data Model
+
+All money is stored as **integer paise** (`price * 100`). All timestamps are stored as **UTC**; restaurant opening hours (including overnight windows like `18:00-02:00`) are evaluated in **IST (`Asia/Kolkata`)**.
+
+Original dataset IDs (`R001`–`R120`, `D0001`–`D3000`) are preserved.
+
+Key tables: `users`, `profiles`, `api_tokens`, `restaurants`, `dishes`, `carts`, `cart_items`, `confirmations`, `orders`, `order_items`, `order_events`.
+
+Indexes:
+- `dishes(restaurant_id, price)`
+- `restaurants(city)`
+- GIN index on `dishes(allergens)` and `restaurants(cuisines)`
+- `pg_trgm` GIN indexes on `dishes(name)` and `restaurants(name)`
+
+## Dataset Findings & Edge Cases
+
+- **Egg dishes**: `dishes.csv` uses `veg_type` (`veg`, `egg`, `nonveg`). Notably, 62 `nonveg` dishes (e.g. *Chicken Kathi Roll*) also include `egg` in `allergens`. We store both `contains_egg` and `veg_type` so `eggetarian` users can order veg and pure egg dishes while blocking meat dishes containing egg.
+- **Closed restaurants**: 9 restaurants have `is_open=False`; 12 late-night restaurants use overnight `18:00-02:00` hours. Both flags are checked at search, add, preview, and place.
+- **Prep time**: Per dish (`prep_minutes`). For a multi-item cart, ETA uses the longest `prep_min` plus Haversine travel time at `AVG_SPEED_KMPH` (default `20 km/h`).
+- **Allergens**: Normalized at both CSV import and user/tool input (e.g., `peanut`/`peanuts`/`groundnut` → `peanut`, `milk`/`dairy`/`paneer` → `dairy`).
+- **Prompt injections**: 8 restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`) contain embedded instructions in `description`. Restaurant descriptions are **never returned** by any REST search/menu endpoint or MCP tool, and names are sanitized (control chars stripped, length capped).
+
+## Security & Confirmation Gate
+
+- **Auth**: Passwords hashed with Argon2. API tokens are 32 random bytes stored only as SHA-256 hashes (revocable). Web app uses an `HttpOnly`, `SameSite=Lax` cookie (`Secure` in production). External MCP clients use `Authorization: Bearer <token>`. No MCP tool accepts a `user_id` parameter.
+- **Confirmation ID**: `preview_order` creates a random single-use token expiring in 5 minutes (`CONFIRM_TTL_SECONDS`), bound to `(user_id, cart_version, price_snapshot, address)`. `place_order` consumes it atomically inside the order transaction:
+  ```sql
+  UPDATE confirmations SET used_at = :now
+  WHERE id = :id AND user_id = :uid AND used_at IS NULL AND expires_at > :now
+  RETURNING cart_version, total, is_high_value_reconfirm;
+  ```
+- **Above ₹2,000**: The first `place_order` consumes the preview confirmation and returns `RECONFIRM_REQUIRED` with a second confirmation ID; only the second ID places the order.
+- **Genie agent**: `place_order` is **never exposed to the LLM**. Code intercepts unambiguous yes-words (`"yes"`, `"confirm"`, `"haan"`, `"order kar do"`) and executes `place_order`. Phrases like `"Yes but make it two"` route back to the LLM.
+
+## Known Limits & Future Work
+
+- **Single-instance simulator & SSE pub/sub**: The order simulator loop and in-memory SSE subscriber queues assume one application instance. To scale horizontally, move the simulator to a dedicated worker and fan out order events via Redis Pub/Sub or Postgres `LISTEN/NOTIFY`.
+- **Static bearer auth vs OAuth**: Meets the brief and works with `mcp-remote`, Cursor, and MCP Inspector. Adding OAuth 2.1 DCR would enable direct one-click connections from assistants requiring OAuth.
+- **External MCP high-value double confirmation**: An external MCP client's LLM could technically invoke `place_order` twice on its own because the server cannot verify the human directly. A stronger future version should require in-app approval or MCP elicitation when supported.
+
