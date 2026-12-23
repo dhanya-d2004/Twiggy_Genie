@@ -1,6 +1,8 @@
 import type {
   CartResult,
   DietType,
+  GroupMenuDish,
+  GroupOrder,
   OrderDetail,
   OrderListItem,
   PreviewData,
@@ -179,6 +181,74 @@ export const api = {
       credentials: 'include',
       body: JSON.stringify({ message: 'reset', thread_id }),
     });
+  },
+
+  // ---------- Group Orders ----------
+
+  async createGroupOrder(title: string): Promise<GroupOrder> {
+    const res = await fetch('/api/group-orders', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ title }),
+    });
+    if (!res.ok) throw new Error(await parseError(res));
+    return res.json();
+  },
+
+  async listGroupOrders(): Promise<GroupOrder[]> {
+    const res = await fetch('/api/group-orders', { credentials: 'include' });
+    if (!res.ok) throw new Error(await parseError(res));
+    return res.json();
+  },
+
+  async mergeGroupOrder(groupId: string): Promise<{ ok: boolean; message: string; cart: CartResult; skipped: Array<{ dish_id: string; error_code: string; message: string }> }> {
+    const res = await fetch(`/api/group-orders/${encodeURIComponent(groupId)}/merge`, {
+      method: 'POST',
+      credentials: 'include',
+    });
+    if (!res.ok) throw new Error(await parseError(res));
+    return res.json();
+  },
+
+  async cancelGroupOrder(groupId: string): Promise<GroupOrder> {
+    const res = await fetch(`/api/group-orders/${encodeURIComponent(groupId)}/cancel`, {
+      method: 'POST',
+      credentials: 'include',
+    });
+    if (!res.ok) throw new Error(await parseError(res));
+    return res.json();
+  },
+
+  async getSharedGroup(shareToken: string): Promise<GroupOrder> {
+    const res = await fetch(`/api/group-orders/share/${encodeURIComponent(shareToken)}`);
+    if (!res.ok) throw new Error(await parseError(res));
+    return res.json();
+  },
+
+  async browseSharedGroupMenu(shareToken: string, q?: string): Promise<{ ok: boolean; city: string; dishes: GroupMenuDish[] }> {
+    const qs = q ? `?q=${encodeURIComponent(q)}&limit=40` : '?limit=40';
+    const res = await fetch(`/api/group-orders/share/${encodeURIComponent(shareToken)}/menu${qs}`);
+    if (!res.ok) throw new Error(await parseError(res));
+    return res.json();
+  },
+
+  async addSharedGroupItem(shareToken: string, guest_name: string, dish_id: string, qty = 1): Promise<GroupOrder> {
+    const res = await fetch(`/api/group-orders/share/${encodeURIComponent(shareToken)}/items`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ guest_name, dish_id, qty }),
+    });
+    if (!res.ok) throw new Error(await parseError(res));
+    return res.json();
+  },
+
+  async removeSharedGroupItem(shareToken: string, itemId: number): Promise<GroupOrder> {
+    const res = await fetch(`/api/group-orders/share/${encodeURIComponent(shareToken)}/items/${itemId}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok) throw new Error(await parseError(res));
+    return res.json();
   },
 };
 

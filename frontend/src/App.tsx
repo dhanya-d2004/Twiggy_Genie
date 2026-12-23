@@ -1,23 +1,33 @@
 import { useEffect, useState } from 'react';
-import { LogOut, MessageSquare, Package, Plug, Sparkles, User } from 'lucide-react';
+import { LogOut, MessageSquare, Package, Plug, Sparkles, User, Users } from 'lucide-react';
 import { api } from './api';
 import { AuthScreen } from './components/AuthScreen';
 import { ChatView } from './components/ChatView';
 import { ConnectView } from './components/ConnectView';
+import { GroupOrdersView } from './components/GroupOrdersView';
+import { GuestGroupPage } from './components/GuestGroupPage';
 import { OrdersView } from './components/OrdersView';
 import { ProfileView } from './components/ProfileView';
 import type { Profile } from './types';
 
-type Tab = 'chat' | 'orders' | 'profile' | 'connect';
+type Tab = 'chat' | 'orders' | 'groups' | 'profile' | 'connect';
 
 export default function App() {
+  // Public shareable group-order link (no login required for friends!)
+  const groupMatch = window.location.pathname.match(/^\/group\/([^/?#]+)/);
+  if (groupMatch && groupMatch[1]) {
+    return <GuestGroupPage shareToken={decodeURIComponent(groupMatch[1])} />;
+  }
+
   const [profile, setProfile] = useState<Profile | null>(null);
   const [checking, setChecking] = useState(true);
   const [tab, setTab] = useState<Tab>('chat');
+  const [cartRefreshKey, setCartRefreshKey] = useState(0);
 
   useEffect(() => {
     const p = window.location.pathname;
     if (p.startsWith('/orders')) setTab('orders');
+    else if (p.startsWith('/group')) setTab('groups');
     else if (p.startsWith('/profile')) setTab('profile');
     else if (p.startsWith('/connect')) setTab('connect');
 
@@ -33,6 +43,7 @@ export default function App() {
     const pathMap: Record<Tab, string> = {
       chat: '/',
       orders: '/orders',
+      groups: '/group',
       profile: '/profile',
       connect: '/connect',
     };
@@ -58,6 +69,7 @@ export default function App() {
 
   const navItems: { id: Tab; label: string; icon: React.ReactNode }[] = [
     { id: 'chat', label: 'Genie Chat', icon: <MessageSquare className="w-4 h-4" /> },
+    { id: 'groups', label: 'Groups', icon: <Users className="w-4 h-4" /> },
     { id: 'orders', label: 'Orders', icon: <Package className="w-4 h-4" /> },
     { id: 'profile', label: 'Profile', icon: <User className="w-4 h-4" /> },
     { id: 'connect', label: 'Connect Assistant', icon: <Plug className="w-4 h-4" /> },
@@ -114,8 +126,16 @@ export default function App() {
 
       <main className="flex-1">
         <div className={tab === 'chat' ? '' : 'hidden'}>
-          <ChatView profile={profile} />
+          <ChatView profile={profile} cartRefreshKey={cartRefreshKey} />
         </div>
+        {tab === 'groups' && (
+          <GroupOrdersView
+            onMerged={() => {
+              setCartRefreshKey((k) => k + 1);
+              navigate('chat');
+            }}
+          />
+        )}
         {tab === 'orders' && <OrdersView />}
         {tab === 'profile' && <ProfileView profile={profile} onUpdated={(p) => setProfile(p)} />}
         {tab === 'connect' && <ConnectView />}

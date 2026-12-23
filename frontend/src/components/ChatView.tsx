@@ -22,7 +22,17 @@ import type { CartResult, ChatMessage, PreviewData, Profile, ToolTrace } from '.
 interface ChatViewProps {
   profile: Profile;
   onOrderPlaced?: (orderId: string) => void;
+  cartRefreshKey?: number;
 }
+
+const ORDER_STATUS_TEXT: Record<string, string> = {
+  PLACED: 'Order placed! Waiting for the restaurant to accept.',
+  ACCEPTED: 'Restaurant accepted your order.',
+  PREPARING: 'Your food is being prepared fresh in the kitchen.',
+  OUT_FOR_DELIVERY: 'Out for delivery! Your rider is on the way.',
+  DELIVERED: 'Delivered! Enjoy your meal.',
+  CANCELLED: 'This order was cancelled.',
+};
 
 const SUGGESTIONS = [
   'Order something spicy under ₹300 that arrives in 30 minutes',
@@ -162,7 +172,7 @@ function PreviewCard({
   );
 }
 
-export function ChatView({ profile, onOrderPlaced }: ChatViewProps) {
+export function ChatView({ profile, onOrderPlaced, cartRefreshKey = 0 }: ChatViewProps) {
   const storageKey = `twiggy_thread_${profile.user_id}`;
   const [threadId, setThreadId] = useState(() => {
     const saved = localStorage.getItem(storageKey);
@@ -183,6 +193,25 @@ export function ChatView({ profile, onOrderPlaced }: ChatViewProps) {
   const [listening, setListening] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
   const sseRef = useRef<EventSource | null>(null);
+  const seenStatusesRef = useRef<Set<string>>(new Set());
+
+  const pushOrderStatusToChat = (orderId: string, status: string, etaAt?: string) => {
+    if (!orderId || !status) return;
+    setActiveOrderStatus({ order_id: orderId, status, eta_at: etaAt });
+    const dedupKey = `${orderId}:${status}`;
+    if (seenStatusesRef.current.has(dedupKey)) return;
+    seenStatusesRef.current.add(dedupKey);
+    const label = ORDER_STATUS_TEXT[status] || `Order status updated to ${status}.`;
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `ord_${dedupKey}_${Date.now()}`,
+        role: 'assistant',
+        content: label,
+        orderEvent: { order_id: orderId, status, eta_at: etaAt },
+      },
+    ]);
+  };
 
   const loadCart = async () => {
     try {
@@ -192,6 +221,10 @@ export function ChatView({ profile, onOrderPlaced }: ChatViewProps) {
       // ignore transient errors
     }
   };
+
+  useEffect(() => {
+    if (cartRefreshKey > 0) loadCart();
+  }, [cartRefreshKey]);
 
   useEffect(() => {
     loadCart();
@@ -211,6 +244,23 @@ export function ChatView({ profile, onOrderPlaced }: ChatViewProps) {
       .catch(() => {
         // ignore if history unavailable
       });
+
+    // Auto-subscribe to the most recent active order so live updates keep appearing in chat
+    api
+      .listOrders()
+      .then((list) => {
+        const active = list.find(
+          (o) => o.status !== 'DELIVERED' && o.status !== 'CANCELLED',
+        );
+        if (active) {
+          setActiveOrderStatus({ order_id: active.order_id, status: active.status, eta_at: active.eta_at });
+          subscribeToOrder(active.order_id);
+        }
+      })
+      .catch(() => {
+        // ignore
+      });
+
     return () => {
       sseRef.current?.close();
     };
@@ -226,7 +276,7 @@ export function ChatView({ profile, onOrderPlaced }: ChatViewProps) {
     es.addEventListener('order_status', (e) => {
       try {
         const data = JSON.parse((e as MessageEvent).data);
-        setActiveOrderStatus({ order_id: data.order_id, status: data.status, eta_at: data.eta_at });
+        pushOrderStatusToChat(data.order_id, data.status, data.eta_at);
         if (data.status === 'DELIVERED' || data.status === 'CANCELLED') {
           es.close();
         }
@@ -302,24 +352,9 @@ export function ChatView({ profile, onOrderPlaced }: ChatViewProps) {
           const orderId = String(ev.data.order_id || '');
           const status = String(ev.data.status || '');
           if (orderId) {
-            setActiveOrderStatus({ order_id: orderId, status, eta_at: ev.data.eta_at as string | undefined });
+            pushOrderStatusToChat(orderId, status, ev.data.eta_at as string | undefined);
             subscribeToOrder(orderId);
             onOrderPlaced?.(orderId);
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantId
-                  ? {
-                      ...m,
-                      orderEvent: {
-                        order_id: orderId,
-                        status,
-                        total_rupees: ev.data.total_rupees as number | undefined,
-                        eta_at: ev.data.eta_at as string | undefined,
-                      },
-                    }
-                  : m,
-              ),
-            );
           }
         } else if (ev.event === 'error') {
           const msg = String(ev.data.message || 'An error occurred');
@@ -476,7 +511,25 @@ export function ChatView({ profile, onOrderPlaced }: ChatViewProps) {
                   </div>
                 )}
 
-                {(m.content || (streaming && m.role === 'assistant' && !m.error)) && (
+                {m.orderEvent ? (
+                  <div
+                    className={`rounded-xl border px-3.5 py-2.5 text-xs flex items-center gap-2.5 ${
+                      m.orderEvent.status === 'CANCELLED'
+                        ? 'bg-red-50 border-red-200 text-red-800'
+                        : m.orderEvent.status === 'DELIVERED'
+                        ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                        : 'bg-sky-50 border-sky-200 text-sky-900'
+                    }`}
+                  >
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    <div>
+                      <div className="font-mono font-bold text-[10px] uppercase tracking-wider opacity-80">
+                        {m.orderEvent.order_id} · {m.orderEvent.status.replace(/_/g, ' ')}
+                      </div>
+                      <div className="font-medium mt-0.5">{m.content}</div>
+                    </div>
+                  </div>
+                ) : (m.content || (streaming && m.role === 'assistant' && !m.error)) ? (
                   <div
                     className={`rounded-2xl px-4 py-2.5 text-sm whitespace-pre-wrap leading-relaxed ${
                       m.role === 'user'
@@ -492,7 +545,7 @@ export function ChatView({ profile, onOrderPlaced }: ChatViewProps) {
                       </span>
                     )}
                   </div>
-                )}
+                ) : null}
 
                 {m.preview && (
                   <PreviewCard

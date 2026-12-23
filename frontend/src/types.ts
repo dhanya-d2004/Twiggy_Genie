@@ -140,3 +140,61 @@ export interface ChatMessage {
   error?: string | null;
 }
 
+export interface GroupOrderItem {
+  id: number;
+  guest_name: string;
+  dish_id: string;
+  dish_name: string;
+  restaurant_id: string;
+  restaurant_name: string;
+  qty: number;
+  unit_price_paise: number;
+  unit_price_rupees: number;
+  line_total_paise: number;
+  line_total_rupees: number;
+  veg: boolean;
+  jain: boolean;
+  spice: number;
+}
+
+export interface GroupGuestBucket {
+  guest_name: string;
+  items: GroupOrderItem[];
+  subtotal_paise: number;
+  subtotal_rupees: number;
+}
+
+export interface GroupOrder {
+  ok: boolean;
+  group_id: string;
+  title: string;
+  city: string;
+  status: string;
+  host_diet: DietType;
+  host_allergens: string[];
+  expires_at: string;
+  created_at?: string | null;
+  item_count: number;
+  total_paise: number;
+  total_rupees: number;
+  items: GroupOrderItem[];
+  by_guest: GroupGuestBucket[];
+  share_token?: string;
+  share_path?: string;
+}
+
+export interface GroupMenuDish {
+  dish_id: string;
+  name: string;
+  restaurant_id: string;
+  restaurant_name: string;
+  cuisines: string[];
+  price_paise: number;
+  price_rupees: number;
+  veg: boolean;
+  jain: boolean;
+  spice: number;
+  prep_min: number;
+  rating: number;
+}
+

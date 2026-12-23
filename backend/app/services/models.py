@@ -231,3 +231,47 @@ class ChatThread(Base):
         onupdate=func.now(),
         nullable=False,
     )
+
+
+class GroupOrder(Base):
+    """
+    Shareable group order created by a logged-in host.
+    Friends add items via `/group/{share_token}` without needing an account;
+    the host merges all items into their own guarded cart before preview/place.
+    """
+    __tablename__ = "group_orders"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)  # GRP-XXXXXX
+    host_user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    share_token: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(120), nullable=False, default="Group Order")
+    city: Mapped[str] = mapped_column(String(64), nullable=False, default="Bengaluru")
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="OPEN", index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint("status IN ('OPEN', 'MERGED', 'CANCELLED')", name="ck_group_orders_status"),
+    )
+
+    items: Mapped[list["GroupOrderItem"]] = relationship(
+        "GroupOrderItem", back_populates="group_order", cascade="all, delete-orphan", order_by="GroupOrderItem.id"
+    )
+
+
+class GroupOrderItem(Base):
+    __tablename__ = "group_order_items"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    group_order_id: Mapped[str] = mapped_column(ForeignKey("group_orders.id", ondelete="CASCADE"), nullable=False, index=True)
+    guest_name: Mapped[str] = mapped_column(String(80), nullable=False)
+    dish_id: Mapped[str] = mapped_column(ForeignKey("dishes.id", ondelete="CASCADE"), nullable=False)
+    qty: Mapped[int] = mapped_column(Integer, nullable=False)
+    added_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint("qty > 0", name="ck_group_order_items_qty_positive"),
+    )
+
+    group_order: Mapped["GroupOrder"] = relationship("GroupOrder", back_populates="items")
+    dish: Mapped["Dish"] = relationship("Dish")

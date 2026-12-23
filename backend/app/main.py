@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 
-from backend.app.api import auth, cart, chat, eval as eval_api, orders, profile, restaurants
+from backend.app.api import auth, cart, chat, eval as eval_api, group_orders, orders, profile, restaurants
 from backend.app.mcp.server import mcp, mcp_app
 from backend.app.services.config import ROOT_DIR, get_settings
 from backend.app.services.db import close_db, get_engine, init_db
@@ -112,6 +112,7 @@ app.include_router(profile.router)
 app.include_router(restaurants.router)
 app.include_router(cart.router)
 app.include_router(orders.router)
+app.include_router(group_orders.router)
 app.include_router(chat.router)
 app.include_router(eval_api.router)
 
@@ -128,7 +129,7 @@ def _serve_spa_index():
     return JSONResponse({"service": "Twiggy & Genie API", "mcp_endpoint": "/mcp", "docs": "/docs"})
 
 
-for _spa_path in ("/", "/login", "/signup", "/profile", "/orders", "/orders/{order_id}", "/connect"):
+for _spa_path in ("/", "/login", "/signup", "/profile", "/orders", "/orders/{order_id}", "/connect", "/group", "/group/{share_token}"):
     app.add_api_route(_spa_path, _serve_spa_index, methods=["GET"], include_in_schema=False)
 
 
