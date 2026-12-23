@@ -9,11 +9,12 @@ from backend.app.mcp.auth import (
     find_active_token,
     issue_token,
     revoke_token,
-    verify_password,
+    verify_password_async,
 )
 from backend.app.services.config import get_settings
 from backend.app.services.db import get_session
 from backend.app.services.models import ApiToken, Profile, User
+from backend.app.services.rate_limit import SlidingWindowRateLimiter
 from backend.app.services.schemas import (
     LoginRequest,
     ProfileResponse,
@@ -26,6 +27,16 @@ from backend.app.services.schemas import (
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 SESSION_COOKIE_NAME = "twiggy_token"
+_auth_limiter = SlidingWindowRateLimiter(window_seconds=60.0, max_keys=4096)
+
+
+def _check_auth_rate_limit(request: Request, action: str, max_per_min: int = 20) -> None:
+    ip = request.client.host if request.client else "unknown"
+    if not _auth_limiter.allow(f"{action}:{ip}", max_per_min):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many authentication attempts. Please wait a minute and try again.",
+        )
 
 
 def extract_raw_token(request: Request) -> str | None:
@@ -85,9 +96,11 @@ def _profile_response(user: User, profile: Profile) -> ProfileResponse:
 @router.post("/signup", response_model=ProfileResponse, status_code=status.HTTP_201_CREATED)
 async def signup(
     body: SignupRequest,
+    request: Request,
     response: Response,
     session: AsyncSession = Depends(get_session),
 ) -> ProfileResponse:
+    _check_auth_rate_limit(request, "signup", max_per_min=15)
     email_norm = body.email.strip().lower()
     existing = await session.scalar(select(User).where(User.email == email_norm))
     if existing:
@@ -115,12 +128,14 @@ async def signup(
 @router.post("/login", response_model=ProfileResponse)
 async def login(
     body: LoginRequest,
+    request: Request,
     response: Response,
     session: AsyncSession = Depends(get_session),
 ) -> ProfileResponse:
+    _check_auth_rate_limit(request, "login", max_per_min=20)
     email_norm = body.email.strip().lower()
     user = await session.scalar(select(User).where(User.email == email_norm))
-    if not user or not verify_password(body.password, user.password_hash):
+    if not user or not await verify_password_async(body.password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
 
     profile = await session.scalar(select(Profile).where(Profile.user_id == user.id))

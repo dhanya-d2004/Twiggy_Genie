@@ -9,7 +9,12 @@ from sqlalchemy import select
 from backend.app.services.config import utc_now
 from backend.app.services.db import get_session_factory
 from backend.app.services.models import Order, OrderEvent
-from backend.app.services.orders import next_status_after, publish_order_event, step_delay_seconds
+from backend.app.services.orders import (
+    next_status_after,
+    notify_order_event_pg,
+    publish_order_event,
+    step_delay_seconds,
+)
 
 logger = logging.getLogger("twiggy.simulator")
 
@@ -22,7 +27,7 @@ async def advance_due_orders_once() -> int:
     factory = get_session_factory()
     now = utc_now()
     advanced = 0
-    published: list[tuple[str, str, str]] = []
+    published: list[tuple[str, str, str, int | None]] = []
 
     async with factory() as session:
         async with session.begin():
@@ -48,12 +53,15 @@ async def advance_due_orders_once() -> int:
                     if next_status_after(nxt) is not None
                     else None
                 )
-                session.add(OrderEvent(order_id=order.id, status=nxt, at=now))
-                published.append((order.id, nxt, now.isoformat()))
+                ev = OrderEvent(order_id=order.id, status=nxt, at=now)
+                session.add(ev)
+                await session.flush()
+                await notify_order_event_pg(session, order.id, nxt, now.isoformat(), event_id=ev.id)
+                published.append((order.id, nxt, now.isoformat(), ev.id))
                 advanced += 1
 
-    for order_id, status, at_iso in published:
-        publish_order_event(order_id, status, at_iso)
+    for order_id, status, at_iso, event_id in published:
+        publish_order_event(order_id, status, at_iso, event_id=event_id)
     return advanced
 
 

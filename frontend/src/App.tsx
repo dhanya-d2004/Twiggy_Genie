@@ -113,7 +113,9 @@ export default function App() {
       </header>
 
       <main className="flex-1">
-        {tab === 'chat' && <ChatView profile={profile} />}
+        <div className={tab === 'chat' ? '' : 'hidden'}>
+          <ChatView profile={profile} />
+        </div>
         {tab === 'orders' && <OrdersView />}
         {tab === 'profile' && <ProfileView profile={profile} onUpdated={(p) => setProfile(p)} />}
         {tab === 'connect' && <ConnectView />}

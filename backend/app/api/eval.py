@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import secrets
-import time
-from collections import defaultdict, deque
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,26 +8,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.mcp.auth import create_user_with_profile, issue_token
 from backend.app.services.config import get_settings
 from backend.app.services.db import get_session
+from backend.app.services.rate_limit import SlidingWindowRateLimiter
 from backend.app.services.schemas import EvalTokenRequest, EvalTokenResponse
 
 router = APIRouter(prefix="/api/eval", tags=["eval"])
 
-# Simple sliding-window rate limiter per client IP (unauthenticated eval contract endpoint)
-_buckets: dict[str, deque[float]] = defaultdict(deque)
+_eval_limiter = SlidingWindowRateLimiter(window_seconds=60.0, max_keys=4096)
 
 
 def _check_rate_limit(client_ip: str) -> None:
     limit = get_settings().eval_rate_limit_per_min
-    now = time.monotonic()
-    q = _buckets[client_ip]
-    while q and (now - q[0]) > 60.0:
-        q.popleft()
-    if len(q) >= limit:
+    if not _eval_limiter.allow(f"eval:{client_ip}", limit):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Eval token rate limit exceeded. Try again shortly.",
         )
-    q.append(now)
 
 
 @router.post("/token", response_model=EvalTokenResponse)

@@ -208,3 +208,26 @@ class OrderEvent(Base):
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     order: Mapped["Order"] = relationship("Order", back_populates="events")
+
+
+class ChatThread(Base):
+    """
+    Persistent conversation & confirmation-gate state for Genie.
+    Ensures pending preview confirmations survive server restarts and work across workers.
+    Cart items and hard constraints always remain in `carts` / `cart_items` as source of truth.
+    """
+    __tablename__ = "chat_threads"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    thread_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    messages: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
+    pending_confirmation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    awaiting_high_value: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    last_search_results: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
+    last_preview: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )

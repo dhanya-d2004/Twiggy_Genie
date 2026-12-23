@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import secrets
 from datetime import timedelta
@@ -27,6 +28,16 @@ def verify_password(password: str, password_hash: str) -> bool:
         return False
     except Exception:
         return False
+
+
+async def hash_password_async(password: str) -> str:
+    """Run CPU-intensive Argon2 hashing in a worker thread to keep the event loop responsive."""
+    return await asyncio.to_thread(hash_password, password)
+
+
+async def verify_password_async(password: str, password_hash: str) -> bool:
+    """Run CPU-intensive Argon2 verification in a worker thread to keep the event loop responsive."""
+    return await asyncio.to_thread(verify_password, password, password_hash)
 
 
 def generate_raw_token() -> str:
@@ -105,7 +116,7 @@ async def create_user_with_profile(
     default_lat, default_lng = city_coords(canon_city)
     user = User(
         email=email.strip().lower(),
-        password_hash=hash_password(password),
+        password_hash=await hash_password_async(password),
         is_eval=is_eval,
     )
     session.add(user)

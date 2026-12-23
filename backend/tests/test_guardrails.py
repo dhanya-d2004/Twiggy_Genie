@@ -26,6 +26,15 @@ from backend.app.services import confirmation as confirmation_service
 from backend.app.services import orders as orders_service
 from backend.app.services import search as search_service
 from backend.app.services.models import Confirmation, Dish, Restaurant, User
+from backend.app.services.rate_limit import SlidingWindowRateLimiter
+from backend.app.mcp.auth import hash_password_async, verify_password_async
+from backend.app.agent.graph import ThreadSessionState, clear_thread_state, load_thread_state, save_thread_state
+from langchain_core.messages import AIMessage, HumanMessage
+
+# Automatically route integration tests to TEST_DATABASE_URL when provided
+if os.getenv("TEST_DATABASE_URL", "").strip():
+    os.environ["DATABASE_URL"] = os.getenv("TEST_DATABASE_URL", "").strip()
+    get_settings.cache_clear()
 
 
 @dataclass
@@ -155,6 +164,83 @@ def test_haversine_and_eta():
     assert eta == 16  # 15 prep + min 1 min travel
 
 
+def test_rate_limiter_enforces_limit_and_bounds_keys():
+    lim = SlidingWindowRateLimiter(window_seconds=60.0, max_keys=10)
+    assert lim.allow("ip1", 2) is True
+    assert lim.allow("ip1", 2) is True
+    assert lim.allow("ip1", 2) is False
+    assert lim.allow("ip2", 2) is True
+    # Flood unique keys to confirm bounded memory cap
+    for i in range(25):
+        lim.allow(f"flood_{i}", 1)
+    assert len(lim._buckets) <= 10
+
+
+def test_publish_order_event_deduplicates_by_event_id():
+    import asyncio
+    q = orders_service.subscribe_order("ORD-DEDUP-1")
+    try:
+        orders_service.publish_order_event("ORD-DEDUP-1", "ACCEPTED", "2026-12-22T10:00:00+00:00", event_id=999901)
+        orders_service.publish_order_event("ORD-DEDUP-1", "ACCEPTED", "2026-12-22T10:00:00+00:00", event_id=999901)
+        assert q.qsize() == 1
+        item = q.get_nowait()
+        assert item["id"] == 999901 and item["status"] == "ACCEPTED"
+    finally:
+        orders_service.unsubscribe_order("ORD-DEDUP-1", q)
+
+
+@pytest.mark.asyncio
+async def test_argon2_async_offload():
+    pw = "SuperSecret!123"
+    hashed = await hash_password_async(pw)
+    assert await verify_password_async(pw, hashed) is True
+    assert await verify_password_async("wrong-pass", hashed) is False
+
+
+@pytest.mark.asyncio
+async def test_chat_thread_persistence_in_postgres():
+    if not get_settings().database_url:
+        pytest.skip("DATABASE_URL not configured")
+    from backend.app.services.db import init_db
+    await init_db()
+    factory = get_session_factory()
+    uid = None
+    try:
+        async with factory() as session:
+            u, _ = await create_user_with_profile(
+                session, f"test_chat_{os.urandom(4).hex()}@twiggy.local", "pass1234",
+                diet="veg", allergens=[], budget_rupees=500, city="Bengaluru", is_eval=True,
+            )
+            uid = u.id
+            await session.commit()
+
+        state = ThreadSessionState(
+            messages=[HumanMessage(content="spicy paneer"), AIMessage(content="Found options!")],
+            pending_confirmation_id="cfm_test_persist_123",
+            awaiting_high_value=True,
+            last_preview={"confirmation_id": "cfm_test_persist_123", "total_rupees": 2500.0},
+        )
+        await save_thread_state(uid, "thread_persist_1", state)
+
+        loaded = await load_thread_state(uid, "thread_persist_1")
+        assert loaded.pending_confirmation_id == "cfm_test_persist_123"
+        assert loaded.awaiting_high_value is True
+        assert len(loaded.messages) == 2
+        assert loaded.messages[0].content == "spicy paneer"
+        assert loaded.last_preview["total_rupees"] == 2500.0
+
+        await clear_thread_state(uid, "thread_persist_1")
+        empty = await load_thread_state(uid, "thread_persist_1")
+        assert empty.pending_confirmation_id is None
+        assert empty.messages == []
+    finally:
+        if uid is not None:
+            async with factory() as session:
+                async with session.begin():
+                    await session.execute(delete(User).where(User.id == uid))
+        await close_db()
+
+
 # ---------- Live Postgres Integration Trap Tests ----------
 
 @pytest.mark.asyncio
@@ -265,6 +351,34 @@ async def test_db_traps_confirmation_ownership_closed_highvalue_and_injection(mo
             big_qty = max(1, (210000 // safe_dish_price) + 1)
             add_b = await cart_service.add_to_cart(session, uid_b, safe_dish_id, big_qty, mode="set")
             assert add_b.ok and add_b.total_paise > 200000
+
+            # Atomicity test: replace_cart=True with a dish exceeding max_total MUST NOT wipe existing valid cart!
+            other_dish = await session.scalar(
+                select(Dish).where(
+                    Dish.restaurant_id != "R001",
+                    Dish.restaurant_id != "R013",
+                    Dish.veg.is_(True),
+                    Dish.contains_egg.is_(False),
+                    Dish.restaurant_id.in_(
+                        select(Restaurant.id).where(Restaurant.city == "Bengaluru", Restaurant.is_open.is_(True))
+                    ),
+                ).limit(1)
+            )
+            if other_dish is not None:
+                failed_replace = await cart_service.add_to_cart(
+                    session, uid_b, other_dish.id, 1, mode="set", max_total_rupees=1.0, replace_cart=True
+                )
+                assert not failed_replace.ok and failed_replace.error_code == "BUDGET_EXCEEDED"
+                cart_after = await cart_service.view_cart(session, uid_b)
+                assert cart_after.restaurant_id == "R001"
+                assert len(cart_after.items) == 1
+                assert cart_after.total_paise > 200000
+                # Clear the synthetic ₹1 cap before proceeding to high-value preview test
+                cart_after_obj = await cart_service.get_or_create_cart(session, uid_b)
+                cart_after_obj.max_total = None
+                cart_after_obj.version += 1
+                await session.commit()
+
             prev_b = await confirmation_service.preview_order(session, uid_b)
             assert prev_b.ok and prev_b.high_value is True and prev_b.confirmation_id
             first_try = await orders_service.place_order(session, uid_b, prev_b.confirmation_id)

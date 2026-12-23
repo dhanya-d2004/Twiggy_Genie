@@ -163,7 +163,14 @@ function PreviewCard({
 }
 
 export function ChatView({ profile, onOrderPlaced }: ChatViewProps) {
-  const [threadId, setThreadId] = useState(() => `web_${profile.user_id}_${Date.now()}`);
+  const storageKey = `twiggy_thread_${profile.user_id}`;
+  const [threadId, setThreadId] = useState(() => {
+    const saved = localStorage.getItem(storageKey);
+    if (saved) return saved;
+    const fresh = `web_${profile.user_id}_${Date.now()}`;
+    localStorage.setItem(storageKey, fresh);
+    return fresh;
+  });
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
@@ -188,10 +195,26 @@ export function ChatView({ profile, onOrderPlaced }: ChatViewProps) {
 
   useEffect(() => {
     loadCart();
+    // Restore persisted chat messages from Postgres on mount / page refresh
+    const savedThread = localStorage.getItem(storageKey) || undefined;
+    api
+      .getChatHistory(savedThread)
+      .then((hist) => {
+        if (hist.thread_id) {
+          setThreadId(hist.thread_id);
+          localStorage.setItem(storageKey, hist.thread_id);
+        }
+        if (hist.messages && hist.messages.length > 0) {
+          setMessages(hist.messages);
+        }
+      })
+      .catch(() => {
+        // ignore if history unavailable
+      });
     return () => {
       sseRef.current?.close();
     };
-  }, []);
+  }, [storageKey]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -316,7 +339,9 @@ export function ChatView({ profile, onOrderPlaced }: ChatViewProps) {
   const handleReset = async () => {
     await api.resetChat(threadId);
     setMessages([]);
-    setThreadId(`web_${profile.user_id}_${Date.now()}`);
+    const fresh = `web_${profile.user_id}_${Date.now()}`;
+    setThreadId(fresh);
+    localStorage.setItem(storageKey, fresh);
     loadCart();
   };
 

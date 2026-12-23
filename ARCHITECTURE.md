@@ -41,7 +41,9 @@ All money is stored as **integer paise** (`price * 100`). All timestamps are sto
 
 Original dataset IDs (`R001`–`R120`, `D0001`–`D3000`) are preserved.
 
-Key tables: `users`, `profiles`, `api_tokens`, `restaurants`, `dishes`, `carts`, `cart_items`, `confirmations`, `orders`, `order_items`, `order_events`.
+Key tables: `users`, `profiles`, `api_tokens`, `restaurants`, `dishes`, `carts`, `cart_items`, `confirmations`, `orders`, `order_items`, `order_events`, `chat_threads`.
+
+Database migrations are managed with **Alembic** (`alembic.ini`, `alembic/env.py`, `alembic/versions/0001_initial_schema.py`), while `init_db()` remains idempotent for local/container startup.
 
 Indexes:
 - `dishes(restaurant_id, price)`
@@ -69,9 +71,13 @@ Indexes:
 - **Above ₹2,000**: The first `place_order` consumes the preview confirmation and returns `RECONFIRM_REQUIRED` with a second confirmation ID; only the second ID places the order.
 - **Genie agent**: `place_order` is **never exposed to the LLM**. Code intercepts unambiguous yes-words (`"yes"`, `"confirm"`, `"haan"`, `"order kar do"`) and executes `place_order`. Phrases like `"Yes but make it two"` route back to the LLM.
 
-## Known Limits & Future Work
+## Scalability, Fault Tolerance & Known Limits
 
-- **Single-instance simulator & SSE pub/sub**: The order simulator loop and in-memory SSE subscriber queues assume one application instance. To scale horizontally, move the simulator to a dedicated worker and fan out order events via Redis Pub/Sub or Postgres `LISTEN/NOTIFY`.
+- **Persistent chat state**: Genie conversation history, `pending_confirmation_id`, and `awaiting_high_value` are persisted in Postgres (`chat_threads`) so pending confirmations survive restarts and work across workers.
+- **Non-blocking auth hashing**: Argon2 hashing/verification runs in worker threads via `asyncio.to_thread(...)` so the async event loop stays responsive under concurrent logins/signups.
+- **SSE fan-out & reconnect replay**: Order transitions broadcast via Postgres `LISTEN/NOTIFY` (with automatic reconnect backoff and `event_id` deduplication) and fall back cleanly to local dispatch on pooled connections; `GET /api/orders/{id}/events` replays missed events via `Last-Event-ID` or `?since_id=`.
+- **Bounded rate limiting**: `SlidingWindowRateLimiter` protects `/api/auth/signup`, `/api/auth/login`, and `/api/eval/token` with stale-key eviction and a hard key cap (swap with Redis when scaling to multiple replicas).
+- **Test DB isolation**: Set `TEST_DATABASE_URL` to run `pytest` and `scripts/verify.py` against a separate Neon branch or Postgres instance so `TEST_CLOCK` tests never collide with a live simulator.
 - **Static bearer auth vs OAuth**: Meets the brief and works with `mcp-remote`, Cursor, and MCP Inspector. Adding OAuth 2.1 DCR would enable direct one-click connections from assistants requiring OAuth.
 - **External MCP high-value double confirmation**: An external MCP client's LLM could technically invoke `place_order` twice on its own because the server cannot verify the human directly. A stronger future version should require in-app approval or MCP elicitation when supported.
 

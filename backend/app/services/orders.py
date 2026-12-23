@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import secrets
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import timedelta
 from typing import Any
 
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = logging.getLogger("twiggy.orders")
 
 from backend.app.services.cart import effective_constraints_for, load_cart_bundle
 from backend.app.services.config import get_settings, utc_now
@@ -24,8 +28,11 @@ from backend.app.services.models import (
 )
 from backend.app.services.schemas import OrderEventOut, OrderItemOut, OrderListItem, OrderOut, PlaceOrderResult
 
-# In-memory SSE pub/sub per order (single-instance design; documented in ARCHITECTURE.md)
+# In-memory SSE pub/sub per order + Postgres LISTEN/NOTIFY for multi-worker fan-out
 _order_subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = defaultdict(set)
+_recent_event_ids: deque[int] = deque(maxlen=512)
+_recent_event_set: set[int] = set()
+ORDER_NOTIFY_CHANNEL = "order_events"
 
 STATUS_FLOW = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"]
 CANCELLABLE_STATUSES = {"PLACED", "ACCEPTED"}
@@ -68,13 +75,99 @@ def unsubscribe_order(order_id: str, q: asyncio.Queue[dict[str, Any]]) -> None:
             _order_subscribers.pop(order_id, None)
 
 
-def publish_order_event(order_id: str, status: str, at_iso: str) -> None:
-    payload = {"order_id": order_id, "status": status, "at": at_iso}
+def publish_order_event(order_id: str, status: str, at_iso: str, event_id: int | None = None) -> None:
+    """Deliver an order status event to local SSE subscribers, deduplicating by event_id."""
+    if event_id is not None:
+        if event_id in _recent_event_set:
+            return
+        if len(_recent_event_ids) == _recent_event_ids.maxlen:
+            old = _recent_event_ids.popleft()
+            _recent_event_set.discard(old)
+        _recent_event_ids.append(event_id)
+        _recent_event_set.add(event_id)
+
+    payload: dict[str, Any] = {"order_id": order_id, "status": status, "at": at_iso}
+    if event_id is not None:
+        payload["id"] = event_id
     for q in list(_order_subscribers.get(order_id, ())):
         try:
             q.put_nowait(payload)
         except asyncio.QueueFull:
             pass
+
+
+async def notify_order_event_pg(session: AsyncSession, order_id: str, status: str, at_iso: str, event_id: int | None = None) -> None:
+    """Broadcast order transition via Postgres NOTIFY so other app workers update SSE clients."""
+    if not get_settings().use_pg_notify:
+        return
+    try:
+        bind = session.get_bind()
+        if bind.dialect.name != "postgresql":
+            return
+        payload = json.dumps({"order_id": order_id, "status": status, "at": at_iso, "id": event_id})
+        await session.execute(text("SELECT pg_notify(:ch, :pl)"), {"ch": ORDER_NOTIFY_CHANNEL, "pl": payload})
+    except Exception as exc:
+        logger.debug("pg_notify skipped: %s", exc)
+
+
+async def order_notify_listener(stop_event: asyncio.Event) -> None:
+    """
+    Fault-tolerant Postgres LISTEN/NOTIFY background task with automatic reconnect backoff.
+    NOTE: Neon pooler endpoints (PgBouncer transaction mode) may drop LISTEN connections;
+    when unavailable this degrades gracefully to local in-process dispatch + SSE replay from DB.
+    """
+    settings = get_settings()
+    if not settings.use_pg_notify or not settings.database_url.startswith("postgresql+asyncpg"):
+        return
+
+    import asyncpg
+
+    # Strip '+asyncpg' scheme for direct asyncpg connection
+    dsn = settings.database_url.replace("postgresql+asyncpg://", "postgresql://", 1)
+    ssl_opt = settings.db_connect_args.get("ssl")
+    backoff = 2.0
+
+    while not stop_event.is_set():
+        conn = None
+        try:
+            conn = await asyncpg.connect(dsn=dsn, ssl=ssl_opt, timeout=10.0)
+
+            def _on_notify(_conn, _pid, _channel, raw_payload: str) -> None:
+                try:
+                    data = json.loads(raw_payload)
+                    publish_order_event(
+                        str(data["order_id"]),
+                        str(data["status"]),
+                        str(data["at"]),
+                        event_id=int(data["id"]) if data.get("id") is not None else None,
+                    )
+                except Exception as exc:
+                    logger.debug("Malformed order_events notify payload: %s", exc)
+
+            await conn.add_listener(ORDER_NOTIFY_CHANNEL, _on_notify)
+            logger.info("Listening on Postgres channel '%s'", ORDER_NOTIFY_CHANNEL)
+            backoff = 2.0
+            while not stop_event.is_set():
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=20.0)
+                except asyncio.TimeoutError:
+                    # Keepalive ping to detect dropped connections early
+                    await conn.execute("SELECT 1")
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.warning("Postgres LISTEN disconnected (%s); retrying in %.0fs", type(exc).__name__, backoff)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=backoff)
+            except asyncio.TimeoutError:
+                pass
+            backoff = min(backoff * 2.0, 30.0)
+        finally:
+            if conn is not None:
+                try:
+                    await conn.close()
+                except Exception:
+                    pass
 
 
 async def place_order(session: AsyncSession, user_id: int, confirmation_id: str) -> PlaceOrderResult:
@@ -151,8 +244,8 @@ async def place_order(session: AsyncSession, user_id: int, confirmation_id: str)
 
     conf_cart_version, conf_total, is_reconfirm = int(row[0]), int(row[1]), bool(row[2])
 
-    # Re-load current cart and verify version + open hours + guardrails + total
-    profile, cart, item_pairs, rest = await load_cart_bundle(session, user_id)
+    # Re-load current cart with row-level lock to prevent concurrent cart mutation races
+    profile, cart, item_pairs, rest = await load_cart_bundle(session, user_id, for_update=True)
     if cart.version != conf_cart_version:
         await session.rollback()
         return PlaceOrderResult(
@@ -275,7 +368,10 @@ async def place_order(session: AsyncSession, user_id: int, confirmation_id: str)
             )
         )
 
-    session.add(OrderEvent(order_id=order_id, status="PLACED", at=now))
+    ev = OrderEvent(order_id=order_id, status="PLACED", at=now)
+    session.add(ev)
+    await session.flush()
+    placed_event_id = ev.id
 
     # Clear cart items and reset cart restaurant + session-only overrides (profile remains intact)
     await session.execute(delete(CartItem).where(CartItem.cart_id == cart.id))
@@ -285,8 +381,9 @@ async def place_order(session: AsyncSession, user_id: int, confirmation_id: str)
     cart.max_total = None
     cart.version += 1
 
+    await notify_order_event_pg(session, order_id, "PLACED", now.isoformat(), event_id=placed_event_id)
     await session.commit()
-    publish_order_event(order_id, "PLACED", now.isoformat())
+    publish_order_event(order_id, "PLACED", now.isoformat(), event_id=placed_event_id)
 
     return PlaceOrderResult(
         ok=True,
@@ -329,7 +426,7 @@ async def _order_to_out(session: AsyncSession, order: Order) -> OrderOut:
             )
             for i in items
         ],
-        history=[OrderEventOut(status=e.status, at=e.at.isoformat()) for e in events],
+        history=[OrderEventOut(id=e.id, status=e.status, at=e.at.isoformat()) for e in events],
     )
 
 
@@ -396,7 +493,11 @@ async def cancel_order(session: AsyncSession, user_id: int, order_id: str) -> Or
     now = utc_now()
     order.status = "CANCELLED"
     order.next_transition_at = None
-    session.add(OrderEvent(order_id=order.id, status="CANCELLED", at=now))
+    ev = OrderEvent(order_id=order.id, status="CANCELLED", at=now)
+    session.add(ev)
+    await session.flush()
+    cancel_event_id = ev.id
+    await notify_order_event_pg(session, order.id, "CANCELLED", now.isoformat(), event_id=cancel_event_id)
     await session.commit()
-    publish_order_event(order.id, "CANCELLED", now.isoformat())
+    publish_order_event(order.id, "CANCELLED", now.isoformat(), event_id=cancel_event_id)
     return await _order_to_out(session, order)

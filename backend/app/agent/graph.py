@@ -6,9 +6,18 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator, Literal, TypedDict
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+    messages_from_dict,
+    messages_to_dict,
+)
 from langgraph.graph import END, START, StateGraph
-from sqlalchemy import select
+from sqlalchemy import delete, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from backend.app.agent.llm import invoke_with_fallback
 from backend.app.agent.mcp_client import TwiggyMCPClient
@@ -16,7 +25,7 @@ from backend.app.agent.prompts import build_system_message
 from backend.app.services.config import get_settings
 from backend.app.services.db import get_session_factory
 from backend.app.services.guardrails import is_clear_yes
-from backend.app.services.models import Order, OrderItem, Profile, Restaurant
+from backend.app.services.models import ChatThread, Order, OrderItem, Profile, Restaurant
 from backend.app.services.schemas import CartResult
 
 logger = logging.getLogger("twiggy.agent")
@@ -42,19 +51,74 @@ class ThreadSessionState:
     last_preview: dict[str, Any] | None = None
 
 
-# Keyed by (user_id, thread_id). Cart/constraints/orders stay in Postgres as source of truth.
-_thread_store: dict[tuple[int, str], ThreadSessionState] = {}
+MAX_STORED_MESSAGES = 30
 
 
-def get_thread_state(user_id: int, thread_id: str) -> ThreadSessionState:
-    key = (user_id, thread_id)
-    if key not in _thread_store:
-        _thread_store[key] = ThreadSessionState()
-    return _thread_store[key]
+async def load_thread_state(user_id: int, thread_id: str) -> ThreadSessionState:
+    """Load persisted conversation & confirmation-gate state from Postgres."""
+    async with get_session_factory()() as session:
+        row = await session.scalar(
+            select(ChatThread).where(ChatThread.user_id == user_id, ChatThread.thread_id == thread_id)
+        )
+        if row is None:
+            return ThreadSessionState()
+        try:
+            msgs = messages_from_dict(list(row.messages or []))
+        except Exception as exc:
+            logger.warning("Failed to deserialize chat_threads messages for user=%s thread=%s: %s", user_id, thread_id, exc)
+            msgs = []
+        return ThreadSessionState(
+            messages=msgs,
+            pending_confirmation_id=row.pending_confirmation_id,
+            awaiting_high_value=bool(row.awaiting_high_value),
+            last_search_results=list(row.last_search_results or []),
+            last_preview=dict(row.last_preview) if row.last_preview else None,
+        )
 
 
-def clear_thread_state(user_id: int, thread_id: str) -> None:
-    _thread_store.pop((user_id, thread_id), None)
+async def save_thread_state(user_id: int, thread_id: str, state: ThreadSessionState) -> None:
+    """Upsert conversation & confirmation-gate state into Postgres atomically."""
+    trimmed = state.messages[-MAX_STORED_MESSAGES:]
+    # Avoid starting history with an orphaned ToolMessage after truncation
+    while trimmed and isinstance(trimmed[0], ToolMessage):
+        trimmed.pop(0)
+    try:
+        serialized_msgs = messages_to_dict(trimmed)
+    except Exception as exc:
+        logger.warning("Failed to serialize messages for user=%s thread=%s: %s", user_id, thread_id, exc)
+        serialized_msgs = []
+
+    values = {
+        "user_id": user_id,
+        "thread_id": thread_id,
+        "messages": serialized_msgs,
+        "pending_confirmation_id": state.pending_confirmation_id,
+        "awaiting_high_value": bool(state.awaiting_high_value),
+        "last_search_results": list(state.last_search_results or [])[:10],
+        "last_preview": state.last_preview,
+    }
+    async with get_session_factory()() as session:
+        async with session.begin():
+            stmt = pg_insert(ChatThread).values(**values)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["user_id", "thread_id"],
+                set_={
+                    "messages": stmt.excluded.messages,
+                    "pending_confirmation_id": stmt.excluded.pending_confirmation_id,
+                    "awaiting_high_value": stmt.excluded.awaiting_high_value,
+                    "last_search_results": stmt.excluded.last_search_results,
+                    "last_preview": stmt.excluded.last_preview,
+                },
+            )
+            await session.execute(stmt)
+
+
+async def clear_thread_state(user_id: int, thread_id: str) -> None:
+    async with get_session_factory()() as session:
+        async with session.begin():
+            await session.execute(
+                delete(ChatThread).where(ChatThread.user_id == user_id, ChatThread.thread_id == thread_id)
+            )
 
 
 def _convert_mcp_tool_for_llm(tool_def: dict[str, Any]) -> dict[str, Any]:
@@ -170,6 +234,7 @@ async def run_genie_turn(
     bearer_token: str,
     user_message: str,
     thread_id: str = "default",
+    request_id: str | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
     """
     Execute one chat turn via LangGraph (`route -> model <-> tools -> respond`),
@@ -178,8 +243,8 @@ async def run_genie_turn(
       token, tool_start, tool_end, cart, preview, order_status, error, done
     """
     settings = get_settings()
-    tstate = get_thread_state(user_id, thread_id)
-    mcp_client = TwiggyMCPClient(bearer_token=bearer_token)
+    tstate = await load_thread_state(user_id, thread_id)
+    mcp_client = TwiggyMCPClient(bearer_token=bearer_token, request_id=request_id)
     max_tools = settings.max_tool_calls_per_turn
 
     # ---------- ROUTE NODE (confirmation gate in code) ----------
@@ -228,6 +293,7 @@ async def run_genie_turn(
                 },
             }
             tstate.messages.append(AIMessage(content=reply))
+            await save_thread_state(user_id, thread_id, tstate)
             yield {"event": "token", "data": {"text": reply}}
             yield {"event": "done", "data": {"thread_id": thread_id, "tool_calls": 1, "model": "code_gate", "input_tokens": 0, "output_tokens": 0}}
             return
@@ -248,6 +314,7 @@ async def run_genie_turn(
             except Exception:
                 pass
             tstate.messages.append(AIMessage(content=reply))
+            await save_thread_state(user_id, thread_id, tstate)
             yield {"event": "token", "data": {"text": reply}}
             yield {"event": "done", "data": {"thread_id": thread_id, "tool_calls": 1, "model": "code_gate", "input_tokens": 0, "output_tokens": 0}}
             return
@@ -257,6 +324,7 @@ async def run_genie_turn(
         tstate.awaiting_high_value = False
         reply = f"Could not place the order ({res.get('error_code')}): {res.get('message', '')} {res.get('next_step', '')}".strip()
         tstate.messages.append(AIMessage(content=reply))
+        await save_thread_state(user_id, thread_id, tstate)
         yield {"event": "token", "data": {"text": reply}}
         yield {"event": "done", "data": {"thread_id": thread_id, "tool_calls": 1, "model": "code_gate", "input_tokens": 0, "output_tokens": 0}}
         return
@@ -395,6 +463,9 @@ async def run_genie_turn(
             )
             working_messages.append(tm)
             tstate.messages.append(tm)
+
+    # Persist updated thread state (messages + pending confirmation id) to Postgres
+    await save_thread_state(user_id, thread_id, tstate)
 
     # Stream final text cleanly in small chunks for responsive UI
     if final_reply:

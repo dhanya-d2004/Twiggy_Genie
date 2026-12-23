@@ -25,10 +25,17 @@ class TwiggyMCPClient:
     Forwards the logged-in user's bearer token on every request to /mcp.
     """
 
-    def __init__(self, bearer_token: str, mcp_url: str | None = None, timeout: float = 20.0) -> None:
+    def __init__(
+        self,
+        bearer_token: str,
+        mcp_url: str | None = None,
+        timeout: float = 20.0,
+        request_id: str | None = None,
+    ) -> None:
         self.bearer_token = bearer_token
         self.mcp_url = mcp_url or resolve_mcp_url()
         self.timeout = timeout
+        self.request_id = request_id
 
     @asynccontextmanager
     async def session(self) -> AsyncGenerator[ClientSession, None]:
@@ -36,6 +43,8 @@ class TwiggyMCPClient:
             "Authorization": f"Bearer {self.bearer_token}",
             "Accept": "application/json, text/event-stream",
         }
+        if self.request_id:
+            headers["X-Request-ID"] = self.request_id
         async with httpx2.AsyncClient(headers=headers, timeout=self.timeout) as http_client:
             async with streamable_http_client(self.mcp_url, http_client=http_client) as (read_stream, write_stream):
                 async with ClientSession(read_stream, write_stream) as mcp_session:

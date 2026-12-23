@@ -17,6 +17,7 @@ from backend.app.api import auth, cart, chat, eval as eval_api, orders, profile,
 from backend.app.mcp.server import mcp, mcp_app
 from backend.app.services.config import ROOT_DIR, get_settings
 from backend.app.services.db import close_db, get_engine, init_db
+from backend.app.services.orders import order_notify_listener
 from backend.app.simulator import simulator_loop
 
 logging.basicConfig(
@@ -34,16 +35,19 @@ async def lifespan(app: FastAPI):
         await init_db()
     stop_event = asyncio.Event()
     sim_task = asyncio.create_task(simulator_loop(stop_event, interval_seconds=2.0))
+    notify_task = asyncio.create_task(order_notify_listener(stop_event))
     try:
         async with mcp.session_manager.run():
             yield
     finally:
         stop_event.set()
         sim_task.cancel()
-        try:
-            await sim_task
-        except asyncio.CancelledError:
-            pass
+        notify_task.cancel()
+        for task in (sim_task, notify_task):
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         await close_db()
         logger.info("Shutdown complete.")
 
@@ -85,6 +89,7 @@ async def request_id_logging_middleware(request: Request, call_next):
 
 
 @app.get("/health")
+@app.get("/api/health")
 async def health() -> JSONResponse:
     db_ok = False
     try:

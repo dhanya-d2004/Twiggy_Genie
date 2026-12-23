@@ -35,11 +35,20 @@ async def get_or_create_cart(session: AsyncSession, user_id: int) -> Cart:
     return cart
 
 
-async def load_cart_bundle(session: AsyncSession, user_id: int) -> tuple[Profile, Cart, list[tuple[CartItem, Dish]], Restaurant | None]:
+async def load_cart_bundle(
+    session: AsyncSession,
+    user_id: int,
+    for_update: bool = False,
+) -> tuple[Profile, Cart, list[tuple[CartItem, Dish]], Restaurant | None]:
     profile = await session.scalar(select(Profile).where(Profile.user_id == user_id))
     if not profile:
         raise ValueError(f"Profile not found for user_id={user_id}")
-    cart = await get_or_create_cart(session, user_id)
+    if for_update:
+        cart = await session.scalar(select(Cart).where(Cart.user_id == user_id).with_for_update())
+        if cart is None:
+            cart = await get_or_create_cart(session, user_id)
+    else:
+        cart = await get_or_create_cart(session, user_id)
     rows = (
         await session.execute(
             select(CartItem, Dish)
@@ -214,7 +223,7 @@ async def add_to_cart(
             next_step="Specify a valid quantity between 0 and 50.",
         )
 
-    profile, cart, item_pairs, current_rest = await load_cart_bundle(session, user_id)
+    profile, cart, item_pairs, current_rest = await load_cart_bundle(session, user_id, for_update=True)
 
     # Persist any stricter constraints immediately so they cannot be forgotten
     if exclude_allergens:
@@ -299,17 +308,17 @@ async def add_to_cart(
             active_constraints=constraints.to_dict(),
         )
 
-    if has_other_items and replace_cart:
-        await session.execute(delete(CartItem).where(CartItem.cart_id == cart.id))
-        item_pairs = []
-        existing_item = None
-        cart.restaurant_id = rest.id
+    # Compute prospective new quantity and total BEFORE mutating or wiping existing cart
+    replacing = has_other_items and replace_cart
+    if replacing:
+        new_qty = quantity if mode == "set" else quantity
+        prospective_total = dish.price * new_qty
+    else:
+        new_qty = quantity if mode == "set" else ((existing_item.qty if existing_item else 0) + quantity)
+        prospective_total = dish.price * new_qty + sum(d.price * ci.qty for ci, d in item_pairs if ci.dish_id != dish.id)
 
-    # Compute prospective new quantity and total to enforce max_total cap
-    new_qty = quantity if mode == "set" else ((existing_item.qty if existing_item else 0) + quantity)
-    prospective_total = dish.price * new_qty + sum(d.price * ci.qty for ci, d in item_pairs if ci.dish_id != dish.id)
     if constraints.max_total_paise is not None and prospective_total > constraints.max_total_paise:
-        await session.commit()
+        await session.commit()  # persist stricter constraints, keep existing cart intact!
         return CartResult(
             ok=False,
             error_code="BUDGET_EXCEEDED",
@@ -320,6 +329,13 @@ async def add_to_cart(
             next_step="Choose a cheaper dish or lower the quantity.",
             active_constraints=constraints.to_dict(),
         )
+
+    # All validations passed — now atomically replace cart items if switching restaurants
+    if replacing:
+        await session.execute(delete(CartItem).where(CartItem.cart_id == cart.id))
+        item_pairs = []
+        existing_item = None
+        cart.restaurant_id = rest.id
 
     # Apply mutation and bump cart version
     cart.restaurant_id = rest.id

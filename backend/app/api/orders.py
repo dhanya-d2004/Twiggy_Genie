@@ -83,6 +83,7 @@ async def cancel(
 async def order_events_sse(
     order_id: str,
     request: Request,
+    since_id: int | None = None,
     user_id: int = Depends(get_current_user_id),
     session: AsyncSession = Depends(get_session),
 ) -> StreamingResponse:
@@ -91,11 +92,27 @@ async def order_events_sse(
     if not initial.ok:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=initial.model_dump())
 
+    # Determine replay cursor from explicit ?since_id= or standard Last-Event-ID header
+    cursor: int | None = since_id
+    if cursor is None:
+        raw_last = request.headers.get("last-event-id", "").strip()
+        if raw_last.isdigit():
+            cursor = int(raw_last)
+
     queue = orders_service.subscribe_order(order_id)
 
     async def event_generator():
         try:
-            yield f"event: order_status\ndata: {json.dumps({'order_id': initial.order_id, 'status': initial.status, 'history': [h.model_dump() for h in initial.history], 'eta_at': initial.eta_at})}\n\n"
+            if cursor is not None:
+                # Replay only missed events after cursor
+                missed = [h for h in initial.history if (h.id is not None and h.id > cursor)]
+                for h in missed:
+                    yield f"id: {h.id}\nevent: order_status\ndata: {json.dumps({'id': h.id, 'order_id': initial.order_id, 'status': h.status, 'at': h.at})}\n\n"
+            else:
+                last_id = initial.history[-1].id if initial.history else None
+                id_line = f"id: {last_id}\n" if last_id is not None else ""
+                yield f"{id_line}event: order_status\ndata: {json.dumps({'id': last_id, 'order_id': initial.order_id, 'status': initial.status, 'history': [h.model_dump() for h in initial.history], 'eta_at': initial.eta_at})}\n\n"
+
             if initial.status in {"DELIVERED", "CANCELLED"}:
                 return
             while True:
@@ -103,7 +120,9 @@ async def order_events_sse(
                     break
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=15.0)
-                    yield f"event: order_status\ndata: {json.dumps(event)}\n\n"
+                    ev_id = event.get("id")
+                    id_line = f"id: {ev_id}\n" if ev_id is not None else ""
+                    yield f"{id_line}event: order_status\ndata: {json.dumps(event)}\n\n"
                     if event.get("status") in {"DELIVERED", "CANCELLED"}:
                         break
                 except asyncio.TimeoutError:

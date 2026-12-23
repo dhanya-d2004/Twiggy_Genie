@@ -225,6 +225,7 @@ class PlaceOrderResult(BaseModel):
 
 
 class OrderEventOut(BaseModel):
+    id: int | None = None
     status: str
     at: str
 

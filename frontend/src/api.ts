@@ -154,6 +154,24 @@ export const api = {
     if (!res.ok) throw new Error(await parseError(res));
   },
 
+  async getChatHistory(thread_id?: string): Promise<{
+    thread_id: string | null;
+    messages: Array<{
+      id: string;
+      role: 'user' | 'assistant';
+      content: string;
+      preview?: PreviewData | null;
+    }>;
+    pending_confirmation_id: string | null;
+    awaiting_high_value: boolean;
+    last_preview: PreviewData | null;
+  }> {
+    const qs = thread_id ? `?thread_id=${encodeURIComponent(thread_id)}` : '';
+    const res = await fetch(`/api/chat/history${qs}`, { credentials: 'include' });
+    if (!res.ok) throw new Error(await parseError(res));
+    return res.json();
+  },
+
   async resetChat(thread_id: string): Promise<void> {
     await fetch('/api/chat/reset', {
       method: 'POST',

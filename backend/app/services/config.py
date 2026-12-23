@@ -87,8 +87,10 @@ def build_async_db_url_and_args(raw_url: str) -> tuple[str, dict[str, Any]]:
 class Settings:
     def __init__(self) -> None:
         raw_db = os.getenv("DATABASE_URL") or os.getenv("database_url") or ""
+        raw_test_db = os.getenv("TEST_DATABASE_URL") or ""
         self.raw_database_url: str = raw_db.strip()
         self.database_url, self.db_connect_args = build_async_db_url_and_args(self.raw_database_url)
+        self.test_database_url, self.test_db_connect_args = build_async_db_url_and_args(raw_test_db.strip())
         self.base_url: str = os.getenv("BASE_URL", "http://localhost:8000").rstrip("/")
         self.gemini_api_key: str = os.getenv("GEMINI_API_KEY", "").strip()
         self.llm_model: str = os.getenv("LLM_MODEL", "gemini-2.5-flash").strip()
@@ -102,6 +104,7 @@ class Settings:
         self.token_ttl_days: int = int(os.getenv("TOKEN_TTL_DAYS", "30"))
         self.env: str = os.getenv("ENV", "development").strip().lower()
         self.max_tool_calls_per_turn: int = int(os.getenv("MAX_TOOL_CALLS_PER_TURN", "8"))
+        self.use_pg_notify: bool = os.getenv("USE_PG_NOTIFY", "true").strip().lower() in {"1", "true", "yes"}
 
 
 @lru_cache
@@ -110,9 +113,10 @@ def get_settings() -> Settings:
 
 
 def utc_now() -> datetime:
-    """Return current UTC time, or fixed TEST_CLOCK when configured."""
-    tc = get_settings().test_clock
-    if tc:
+    """Return current UTC time, or fixed TEST_CLOCK when configured outside production."""
+    settings = get_settings()
+    tc = settings.test_clock
+    if tc and settings.env != "production":
         dt = datetime.fromisoformat(tc.replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
