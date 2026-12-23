@@ -4,7 +4,7 @@ import secrets
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.services import cart as cart_service
@@ -284,31 +284,51 @@ async def merge_group_to_host_cart(
     group_id: str,
 ) -> dict[str, Any]:
     """
-    Merge all items from a group order into the host's guarded cart
-    (using add_to_cart with confirm_multi_restaurant=True so every guardrail is re-checked).
+    Atomically claim a group order (OPEN -> MERGED) and sync all its items into the host's
+    guarded cart. Using an atomic SQL claim prevents double-clicks / concurrent requests
+    from merging the same group twice, and `mode='set'` ensures each group dish lands at
+    its exact aggregated group quantity rather than inflating existing quantities.
     """
-    group = await session.scalar(
-        select(GroupOrder)
-        .where(GroupOrder.id == group_id.strip(), GroupOrder.host_user_id == host_user_id)
-        .with_for_update()
+    gid = group_id.strip()
+    claim = await session.execute(
+        text(
+            """
+            UPDATE group_orders
+            SET status = 'MERGED'
+            WHERE id = :gid
+              AND host_user_id = :uid
+              AND status = 'OPEN'
+            RETURNING id
+            """
+        ),
+        {"gid": gid, "uid": host_user_id},
     )
-    if not group:
-        return {"ok": False, "error_code": "GROUP_NOT_FOUND", "message": "Group order not found."}
-    if group.status != "OPEN":
-        return {"ok": False, "error_code": "GROUP_CLOSED", "message": f"Group order is already {group.status}."}
+    if claim.first() is None:
+        await session.rollback()
+        existing = await session.scalar(
+            select(GroupOrder).where(GroupOrder.id == gid, GroupOrder.host_user_id == host_user_id)
+        )
+        if not existing:
+            return {"ok": False, "error_code": "GROUP_NOT_FOUND", "message": "Group order not found."}
+        return {"ok": False, "error_code": "GROUP_CLOSED", "message": f"Group order is already {existing.status}."}
 
     items = (
-        await session.scalars(select(GroupOrderItem).where(GroupOrderItem.group_order_id == group.id))
+        await session.scalars(select(GroupOrderItem).where(GroupOrderItem.group_order_id == gid))
     ).all()
     if not items:
+        await session.execute(
+            text("UPDATE group_orders SET status = 'OPEN' WHERE id = :gid AND host_user_id = :uid"),
+            {"gid": gid, "uid": host_user_id},
+        )
+        await session.commit()
         return {"ok": False, "error_code": "EMPTY_GROUP", "message": "No items have been added to this group order yet."}
 
-    # Aggregate quantities by dish_id
+    # Commit the atomic claim before invoking cart_service.add_to_cart (which manages its own commits)
     qty_by_dish: dict[str, int] = {}
     for gi in items:
         qty_by_dish[gi.dish_id] = qty_by_dish.get(gi.dish_id, 0) + gi.qty
+    await session.commit()
 
-    # Commit lock read cleanly before calling cart_service.add_to_cart
     last_cart: CartResult | None = None
     skipped: list[dict[str, str]] = []
     for dish_id, qty in qty_by_dish.items():
@@ -317,7 +337,7 @@ async def merge_group_to_host_cart(
             user_id=host_user_id,
             dish_id=dish_id,
             quantity=min(50, qty),
-            mode="add",
+            mode="set",
             confirm_multi_restaurant=True,
         )
         if res.ok:
@@ -325,16 +345,18 @@ async def merge_group_to_host_cart(
         else:
             skipped.append({"dish_id": dish_id, "error_code": res.error_code or "BLOCKED", "message": res.message or ""})
 
-    # Re-fetch group to mark MERGED if at least one item merged cleanly
-    group_ref = await session.scalar(select(GroupOrder).where(GroupOrder.id == group_id.strip()))
-    if group_ref and last_cart is not None:
-        group_ref.status = "MERGED"
+    # If every single item was blocked/closed, revert status back to OPEN so host can edit/retry
+    if last_cart is None:
+        await session.execute(
+            text("UPDATE group_orders SET status = 'OPEN' WHERE id = :gid AND host_user_id = :uid"),
+            {"gid": gid, "uid": host_user_id},
+        )
         await session.commit()
 
     cart_view = last_cart or await cart_service.view_cart(session, host_user_id)
     return {
         "ok": last_cart is not None,
-        "group_id": group_id,
+        "group_id": gid,
         "cart": cart_view.model_dump(),
         "skipped": skipped,
         "message": (

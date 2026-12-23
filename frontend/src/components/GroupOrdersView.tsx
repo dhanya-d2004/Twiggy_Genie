@@ -8,6 +8,7 @@ export function GroupOrdersView({ onMerged }: { onMerged: () => void }) {
   const [title, setTitle] = useState('Team Lunch');
   const [creating, setCreating] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [mergingId, setMergingId] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   const loadGroups = async () => {
@@ -49,6 +50,8 @@ export function GroupOrdersView({ onMerged }: { onMerged: () => void }) {
   };
 
   const handleMerge = async (groupId: string) => {
+    if (mergingId) return;
+    setMergingId(groupId);
     setStatusMsg(null);
     try {
       const res = await api.mergeGroupOrder(groupId);
@@ -57,6 +60,8 @@ export function GroupOrdersView({ onMerged }: { onMerged: () => void }) {
       onMerged();
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Failed to merge group order');
+    } finally {
+      setMergingId(null);
     }
   };
 
@@ -163,11 +168,11 @@ export function GroupOrdersView({ onMerged }: { onMerged: () => void }) {
                         </button>
                         <button
                           type="button"
-                          disabled={g.items.length === 0}
+                          disabled={g.items.length === 0 || mergingId === g.group_id}
                           onClick={() => handleMerge(g.group_id)}
                           className="px-3 py-1.5 rounded-lg bg-twiggy-600 hover:bg-twiggy-700 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1"
                         >
-                          <ShoppingBag className="w-3.5 h-3.5" /> Merge into Cart
+                          <ShoppingBag className="w-3.5 h-3.5" /> {mergingId === g.group_id ? 'Merging…' : 'Merge into Cart'}
                         </button>
                         <button
                           type="button"
