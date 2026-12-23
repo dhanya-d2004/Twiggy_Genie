@@ -74,26 +74,62 @@ def effective_constraints_for(profile: Profile, cart: Cart) -> EffectiveConstrai
     )
 
 
+async def load_cart_restaurants(
+    session: AsyncSession,
+    item_pairs: list[tuple[CartItem, Dish]],
+    fallback_rest: Restaurant | None = None,
+) -> dict[str, Restaurant]:
+    """Load all distinct Restaurant rows referenced by items in the cart."""
+    rest_ids = {dish.restaurant_id for _, dish in item_pairs}
+    rest_map: dict[str, Restaurant] = {}
+    if fallback_rest is not None and fallback_rest.id in rest_ids:
+        rest_map[fallback_rest.id] = fallback_rest
+    missing = [rid for rid in rest_ids if rid not in rest_map]
+    if missing:
+        rows = (await session.scalars(select(Restaurant).where(Restaurant.id.in_(missing)))).all()
+        for r in rows:
+            rest_map[r.id] = r
+    return rest_map
+
+
 def build_cart_result(
     profile: Profile,
     cart: Cart,
     item_pairs: list[tuple[CartItem, Dish]],
     rest: Restaurant | None,
     warnings: list[str] | None = None,
+    restaurants_map: dict[str, Restaurant] | None = None,
 ) -> CartResult:
     now = utc_now()
+    r_map: dict[str, Restaurant] = dict(restaurants_map or {})
+    if rest is not None and rest.id not in r_map:
+        r_map[rest.id] = rest
+
     items_out: list[CartItemOut] = []
     total_paise = 0
-    max_prep = 0
+    max_eta_min: int | None = None
+    distinct_rest_ids: list[str] = []
+    closed_names: list[str] = []
 
     for ci, dish in item_pairs:
         line_paise = dish.price * ci.qty
         total_paise += line_paise
-        if dish.prep_min > max_prep:
-            max_prep = dish.prep_min
+        d_rest = r_map.get(dish.restaurant_id) or rest
+        d_rest_name = sanitize_name(d_rest.name, max_len=80) if d_rest is not None else dish.restaurant_id
+        if dish.restaurant_id not in distinct_rest_ids:
+            distinct_rest_ids.append(dish.restaurant_id)
+            if d_rest is not None and not is_restaurant_open(d_rest.is_open, d_rest.open_hours, now):
+                closed_names.append(f"{d_rest_name} ({d_rest.open_hours} IST)")
+        if d_rest is not None:
+            d_eta = calculate_eta_minutes(dish.prep_min, d_rest.lat, d_rest.lng, profile.lat, profile.lng)
+            if max_eta_min is None or d_eta > max_eta_min:
+                max_eta_min = d_eta
+
         items_out.append(
             CartItemOut(
                 dish_id=dish.id,
+                restaurant_id=dish.restaurant_id,
+                restaurant_name=d_rest_name,
                 name=sanitize_name(dish.name, max_len=80),
                 qty=ci.qty,
                 unit_price_rupees=round(dish.price / 100.0, 2),
@@ -109,16 +145,28 @@ def build_cart_result(
             )
         )
 
-    r_open = True
-    eta_min: int | None = None
-    if rest is not None and items_out:
-        r_open = is_restaurant_open(rest.is_open, rest.open_hours, now)
-        eta_min = calculate_eta_minutes(max_prep, rest.lat, rest.lng, profile.lat, profile.lng)
+    is_multi = len(distinct_rest_ids) > 1
+    r_open = not bool(closed_names)
+    eta_min = max_eta_min if items_out else None
+
+    if not items_out:
+        out_rest_id = None
+        out_rest_name = None
+    elif is_multi:
+        out_rest_id = rest.id if rest else distinct_rest_ids[0]
+        out_rest_name = f"Multiple restaurants ({len(distinct_rest_ids)})"
+    else:
+        single = r_map.get(distinct_rest_ids[0]) or rest
+        out_rest_id = single.id if single else distinct_rest_ids[0]
+        out_rest_name = sanitize_name(single.name, max_len=80) if single else distinct_rest_ids[0]
 
     constraints = effective_constraints_for(profile, cart)
     out_warnings = list(warnings or [])
-    if rest is not None and items_out and not r_open:
-        out_warnings.append(f"{sanitize_name(rest.name)} is currently closed ({rest.open_hours} IST).")
+    if is_multi:
+        names = [sanitize_name(r_map[rid].name, max_len=80) if rid in r_map else rid for rid in distinct_rest_ids]
+        out_warnings.append(f"Cart contains items from multiple restaurants: {', '.join(names)}.")
+    for cname in closed_names:
+        out_warnings.append(f"{cname} is currently closed.")
     if total_paise > get_settings().high_value_threshold_paise:
         out_warnings.append(
             f"High-value order above ₹{get_settings().high_value_threshold_paise // 100}: requires a second explicit confirmation."
@@ -130,8 +178,8 @@ def build_cart_result(
 
     return CartResult(
         ok=True,
-        restaurant_id=rest.id if (rest and items_out) else None,
-        restaurant_name=sanitize_name(rest.name, max_len=80) if (rest and items_out) else None,
+        restaurant_id=out_rest_id,
+        restaurant_name=out_rest_name,
         restaurant_is_open=r_open,
         items=items_out,
         total_rupees=round(total_paise / 100.0, 2),
@@ -145,7 +193,8 @@ def build_cart_result(
 
 async def view_cart(session: AsyncSession, user_id: int) -> CartResult:
     profile, cart, item_pairs, rest = await load_cart_bundle(session, user_id)
-    return build_cart_result(profile, cart, item_pairs, rest)
+    r_map = await load_cart_restaurants(session, item_pairs, rest)
+    return build_cart_result(profile, cart, item_pairs, rest, restaurants_map=r_map)
 
 
 async def update_cart_constraints(
@@ -199,12 +248,15 @@ async def add_to_cart(
     diet: str | None = None,
     max_total_rupees: float | None = None,
     replace_cart: bool = False,
+    confirm_multi_restaurant: bool = False,
 ) -> CartResult:
     """
     Mutate cart through a single guarded code path.
     - mode="set" with quantity=0 removes the item.
     - Closed restaurants are rejected.
-    - Second restaurant requires replace_cart=True.
+    - Adding from another restaurant returns a DIFFERENT_RESTAURANT warning unless the user
+      confirms (`confirm_multi_restaurant=True` to append alongside existing items, or
+      `replace_cart=True` to switch restaurants).
     - Stricter constraints (allergens, diet, max_total) are saved on the cart.
     - Every cart change bumps cart.version (invalidating existing confirmations).
     """
@@ -262,13 +314,20 @@ async def add_to_cart(
             remaining = [(ci, d) for ci, d in item_pairs if ci.dish_id != dish.id]
             if not remaining:
                 cart.restaurant_id = None
+                primary_rest = None
+            else:
+                cart.restaurant_id = remaining[0][1].restaurant_id
+                primary_rest = await session.scalar(select(Restaurant).where(Restaurant.id == cart.restaurant_id))
             cart.version += 1
             await session.commit()
-            return build_cart_result(profile, cart, remaining, current_rest if remaining else None)
-        return build_cart_result(profile, cart, item_pairs, current_rest, warnings=["Item was not in cart."])
+            r_map = await load_cart_restaurants(session, remaining, primary_rest)
+            return build_cart_result(profile, cart, remaining, primary_rest, restaurants_map=r_map)
+        r_map = await load_cart_restaurants(session, item_pairs, current_rest)
+        return build_cart_result(profile, cart, item_pairs, current_rest, warnings=["Item was not in cart."], restaurants_map=r_map)
 
     if mode == "add" and quantity == 0:
-        return build_cart_result(profile, cart, item_pairs, current_rest)
+        r_map = await load_cart_restaurants(session, item_pairs, current_rest)
+        return build_cart_result(profile, cart, item_pairs, current_rest, restaurants_map=r_map)
 
     # 1. Closed restaurant check
     if not is_restaurant_open(rest.is_open, rest.open_hours, utc_now()):
@@ -294,17 +353,25 @@ async def add_to_cart(
             active_constraints=constraints.to_dict(),
         )
 
-    # 3. Single-restaurant cart rule
-    has_other_items = bool(item_pairs) and cart.restaurant_id is not None and cart.restaurant_id != rest.id
-    if has_other_items and not replace_cart:
+    # 3. Multi-restaurant warning & confirmation gate
+    existing_rest_ids = {d.restaurant_id for _, d in item_pairs}
+    has_other_items = bool(item_pairs) and (rest.id not in existing_rest_ids)
+    if has_other_items and not replace_cart and not confirm_multi_restaurant:
+        r_map = await load_cart_restaurants(session, item_pairs, current_rest)
+        existing_names = sorted({sanitize_name(r.name, max_len=80) for r in r_map.values()})
         return CartResult(
             ok=False,
             error_code="DIFFERENT_RESTAURANT",
             message=(
-                f"Your cart already has items from {sanitize_name(current_rest.name) if current_rest else cart.restaurant_id}. "
-                f"Switching to {sanitize_name(rest.name)} requires replace_cart=True."
+                f"Your cart already has items from {', '.join(existing_names)}. "
+                f"Adding '{sanitize_name(dish.name, max_len=80)}' from {sanitize_name(rest.name, max_len=80)} "
+                f"will combine items from multiple restaurants in your cart."
             ),
-            next_step="Ask the user whether to replace their current cart, or call add_to_cart with replace_cart=True.",
+            next_step=(
+                "Warn the user that their cart already has items from another restaurant and ask if they wish to continue. "
+                "If yes, call add_to_cart again with confirm_multi_restaurant=True to append it alongside existing items "
+                "(or replace_cart=True only if they explicitly want to discard the existing items)."
+            ),
             active_constraints=constraints.to_dict(),
         )
 
@@ -336,9 +403,10 @@ async def add_to_cart(
         item_pairs = []
         existing_item = None
         cart.restaurant_id = rest.id
+    elif cart.restaurant_id is None:
+        cart.restaurant_id = rest.id
 
     # Apply mutation and bump cart version
-    cart.restaurant_id = rest.id
     if existing_item is None:
         ci = CartItem(cart_id=cart.id, dish_id=dish.id, qty=new_qty)
         session.add(ci)
@@ -349,5 +417,8 @@ async def add_to_cart(
     cart.version += 1
     await session.commit()
 
-    return build_cart_result(profile, cart, item_pairs, rest)
+    primary_rest = rest if (replacing or current_rest is None) else current_rest
+    r_map = await load_cart_restaurants(session, item_pairs, primary_rest)
+    r_map[rest.id] = rest
+    return build_cart_result(profile, cart, item_pairs, primary_rest, restaurants_map=r_map)
 

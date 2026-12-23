@@ -35,6 +35,7 @@ async def modify_cart_item(
         diet=body.diet,
         max_total_rupees=body.max_total_rupees,
         replace_cart=body.replace_cart,
+        confirm_multi_restaurant=body.confirm_multi_restaurant,
     )
     if not result.ok:
         code_map = {

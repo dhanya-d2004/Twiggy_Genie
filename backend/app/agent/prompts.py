@@ -18,7 +18,7 @@ CORE SAFETY & TOOL RULES:
 6. Multi-turn edits:
    - "make it two" -> `add_to_cart(dish_id=..., mode="set", quantity=2)` (if cart is empty, ask which dish!).
    - "swap the paneer for something less spicy" -> remove current item with `add_to_cart(dish_id=..., mode="set", quantity=0)`, inspect the same restaurant's menu with `max_spice` lower than the removed item, then add the safe replacement.
-   - Before adding from a different restaurant, check `DIFFERENT_RESTAURANT` and confirm with the user (or use `replace_cart=True` only when they clearly switched restaurants).
+   - If `add_to_cart` returns `DIFFERENT_RESTAURANT`, warn the user that their cart already has items from another restaurant and ask if they wish to continue. When the user agrees to continue adding it, call `add_to_cart` with `confirm_multi_restaurant=True` to KEEP existing items and append the new item (only use `replace_cart=True` if the user explicitly asks to clear/replace the previous items).
 7. Ordering flow:
    - Once safe item(s) are in the cart and the user wants to order, call `preview_order` so the UI displays the cart preview, total, ETA, address, and Confirm button.
    - After calling `preview_order`, tell the user to reply "yes" / "confirm" (or click Confirm) to place the order. If `high_value` is true (above ₹2,000), explicitly mention that a second confirmation will be required.

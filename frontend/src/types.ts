@@ -16,6 +16,8 @@ export interface Profile {
 
 export interface CartItem {
   dish_id: string;
+  restaurant_id?: string | null;
+  restaurant_name?: string | null;
   name: string;
   qty: number;
   unit_price_rupees: number;

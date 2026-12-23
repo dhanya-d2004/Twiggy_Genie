@@ -152,10 +152,13 @@ class CartItemInput(BaseModel):
     diet: DietType | None = None
     max_total_rupees: float | None = Field(default=None, ge=0)
     replace_cart: bool = False
+    confirm_multi_restaurant: bool = False
 
 
 class CartItemOut(BaseModel):
     dish_id: str
+    restaurant_id: str | None = None
+    restaurant_name: str | None = None
     name: str
     qty: int
     unit_price_rupees: float

@@ -99,13 +99,14 @@ def register_tools(mcp: MCPServer) -> None:
         diet: Literal["veg", "jain", "eggetarian", "nonveg"] | None = None,
         max_total: float | None = None,
         replace_cart: bool = False,
+        confirm_multi_restaurant: bool = False,
     ) -> CartResult:
         """
         Add, update, or remove a dish in the authenticated user's cart.
         - Use mode='add' to increment quantity, or mode='set' to set an exact quantity (mode='set', quantity=0 removes the dish).
         - Stricter constraints (`exclude_allergens`, `diet`, `max_total` in rupees) are saved onto the cart so later turns cannot forget them.
         - Closed restaurants and dishes violating diet/allergens are refused with a stable error_code (ALLERGEN_BLOCKED, DIET_BLOCKED, RESTAURANT_CLOSED, etc.).
-        - Adding from a second restaurant fails with DIFFERENT_RESTAURANT unless replace_cart=True.
+        - Adding from another restaurant returns DIFFERENT_RESTAURANT as a warning: ask the user if they wish to continue. If yes, call again with confirm_multi_restaurant=True to append it alongside existing items (or replace_cart=True only if they want to discard the existing items).
         """
         user_id = _current_user_id()
         async with get_session_factory()() as session:
@@ -119,6 +120,7 @@ def register_tools(mcp: MCPServer) -> None:
                 diet=diet,
                 max_total_rupees=max_total,
                 replace_cart=replace_cart,
+                confirm_multi_restaurant=confirm_multi_restaurant,
             )
 
     @mcp.tool()

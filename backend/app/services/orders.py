@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = logging.getLogger("twiggy.orders")
 
-from backend.app.services.cart import effective_constraints_for, load_cart_bundle
+from backend.app.services.cart import effective_constraints_for, load_cart_bundle, load_cart_restaurants
 from backend.app.services.config import get_settings, utc_now
 from backend.app.services.confirmation import generate_confirmation_id
 from backend.app.services.eta import compute_eta_at, is_restaurant_open
@@ -262,18 +262,22 @@ async def place_order(session: AsyncSession, user_id: int, confirmation_id: str)
             message="Your cart is empty.",
             next_step="Add dishes to your cart and call preview_order.",
         )
-    if not is_restaurant_open(rest.is_open, rest.open_hours, now):
-        await session.rollback()
-        return PlaceOrderResult(
-            ok=False,
-            error_code="RESTAURANT_CLOSED",
-            message=f"{sanitize_name(rest.name)} is now closed ({rest.open_hours} IST) and cannot take orders.",
-            next_step="Choose an open restaurant instead.",
-        )
+    r_map = await load_cart_restaurants(session, item_pairs, rest)
+    for r_item in r_map.values():
+        if not is_restaurant_open(r_item.is_open, r_item.open_hours, now):
+            await session.rollback()
+            return PlaceOrderResult(
+                ok=False,
+                error_code="RESTAURANT_CLOSED",
+                message=f"{sanitize_name(r_item.name)} is now closed ({r_item.open_hours} IST) and cannot take orders.",
+                next_step="Remove items from the closed restaurant or choose an open restaurant instead.",
+            )
 
     constraints = effective_constraints_for(profile, cart)
     live_total = 0
-    max_prep = 0
+    max_eta_min = 0
+    from backend.app.services.eta import calculate_eta_minutes
+
     for ci, dish in item_pairs:
         chk = check_dish(dish, constraints)
         if not chk.allowed:
@@ -285,8 +289,10 @@ async def place_order(session: AsyncSession, user_id: int, confirmation_id: str)
                 next_step="Remove the blocked item and preview again.",
             )
         live_total += dish.price * ci.qty
-        if dish.prep_min > max_prep:
-            max_prep = dish.prep_min
+        d_rest = r_map.get(dish.restaurant_id) or rest
+        d_eta = calculate_eta_minutes(dish.prep_min, d_rest.lat, d_rest.lng, profile.lat, profile.lng)
+        if d_eta > max_eta_min:
+            max_eta_min = d_eta
 
     if live_total != conf_total:
         await session.rollback()
@@ -337,10 +343,7 @@ async def place_order(session: AsyncSession, user_id: int, confirmation_id: str)
         )
 
     # All checks passed — create Order, OrderItems, initial OrderEvent, and clear cart in same transaction
-    from backend.app.services.eta import calculate_eta_minutes
-
-    eta_min = calculate_eta_minutes(max_prep, rest.lat, rest.lng, profile.lat, profile.lng)
-    eta_at = compute_eta_at(now, eta_min)
+    eta_at = compute_eta_at(now, max_eta_min)
     order_id = f"ORD-{secrets.token_hex(4).upper()}"
 
     order = Order(

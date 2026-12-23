@@ -28,19 +28,25 @@ def _extract_usage(msg: AIMessage) -> tuple[int, int]:
     return in_tok, out_tok
 
 
-def _is_rate_limit_error(exc: Exception) -> bool:
+def _is_retryable_error(exc: Exception) -> bool:
     s = str(exc).lower()
-    return "429" in s or "resource_exhausted" in s or "quota" in s or "rate limit" in s
+    return any(
+        tok in s
+        for tok in ("429", "resource_exhausted", "quota", "rate limit", "503", "unavailable", "500", "internal", "overloaded", "deadline_exceeded")
+    )
 
 
 def _create_chat_model(model_name: str, api_key: str, timeout: float = 30.0) -> ChatGoogleGenerativeAI:
-    return ChatGoogleGenerativeAI(
-        model=model_name,
-        google_api_key=api_key,
-        temperature=0.1,
-        max_retries=0,  # we handle retry + fallback explicitly
-        timeout=timeout,
-    )
+    kwargs: dict[str, Any] = {
+        "model": model_name,
+        "google_api_key": api_key,
+        "max_retries": 0,  # we handle retry + fallback explicitly
+        "timeout": timeout,
+    }
+    # Gemini 3.x models use fixed sampling defaults and warn if `temperature` is passed
+    if "gemini-3" not in model_name.lower():
+        kwargs["temperature"] = 0.1
+    return ChatGoogleGenerativeAI(**kwargs)
 
 
 async def invoke_with_fallback(
@@ -83,8 +89,16 @@ async def invoke_with_fallback(
                 )
             except Exception as exc:
                 last_exc = exc
-                logger.warning("LLM call failed (model=%s, attempt=%d): %s", model_name, attempt + 1, type(exc).__name__)
-                if _is_rate_limit_error(exc) and attempt == 0 and attempts > 1:
+                cause = f" | cause={type(exc.__cause__).__name__}: {str(exc.__cause__)[:200]}" if exc.__cause__ else ""
+                logger.warning(
+                    "LLM call failed (model=%s, attempt=%d): %s: %s%s",
+                    model_name,
+                    attempt + 1,
+                    type(exc).__name__,
+                    str(exc)[:400],
+                    cause,
+                )
+                if _is_retryable_error(exc) and attempt == 0 and attempts > 1:
                     await asyncio.sleep(1.5)
                     continue
                 break

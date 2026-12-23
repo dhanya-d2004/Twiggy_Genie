@@ -28,8 +28,14 @@ from backend.app.services import search as search_service
 from backend.app.services.models import Confirmation, Dish, Restaurant, User
 from backend.app.services.rate_limit import SlidingWindowRateLimiter
 from backend.app.mcp.auth import hash_password_async, verify_password_async
-from backend.app.agent.graph import ThreadSessionState, clear_thread_state, load_thread_state, save_thread_state
-from langchain_core.messages import AIMessage, HumanMessage
+from backend.app.agent.graph import (
+    ThreadSessionState,
+    clear_thread_state,
+    load_thread_state,
+    sanitize_message_history,
+    save_thread_state,
+)
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 # Automatically route integration tests to TEST_DATABASE_URL when provided
 if os.getenv("TEST_DATABASE_URL", "").strip():
@@ -187,6 +193,48 @@ def test_publish_order_event_deduplicates_by_event_id():
         assert item["id"] == 999901 and item["status"] == "ACCEPTED"
     finally:
         orders_service.unsubscribe_order("ORD-DEDUP-1", q)
+
+
+def test_sanitize_message_history_prevents_gemini_turn_order_error():
+    tc_ai_1 = AIMessage(content="", tool_calls=[{"name": "search_restaurants", "args": {}, "id": "call_1", "type": "tool_call"}])
+    tm_1 = ToolMessage(content='{"ok": true}', tool_call_id="call_1", name="search_restaurants")
+    tc_ai_2 = AIMessage(content="", tool_calls=[{"name": "get_menu", "args": {"restaurant_id": "R001"}, "id": "call_2", "type": "tool_call"}])
+    tm_2 = ToolMessage(content='{"ok": true}', tool_call_id="call_2", name="get_menu")
+    tc_ai_dangling = AIMessage(content="", tool_calls=[{"name": "view_cart", "args": {}, "id": "call_dangling", "type": "tool_call"}])
+
+    # Case 1: sliced right onto an AIMessage(tool_calls) at the front
+    res1 = sanitize_message_history([tc_ai_1, tm_1, HumanMessage(content="next"), AIMessage(content="ok")], max_messages=10)
+    assert isinstance(res1[0], HumanMessage)
+    assert len(res1) == 2
+
+    # Case 2: AIMessage(tool_calls) immediately after another text AIMessage (forbidden by Gemini!)
+    res2 = sanitize_message_history(
+        [HumanMessage(content="hi"), AIMessage(content="sure"), tc_ai_2, tm_2, HumanMessage(content="thanks")],
+        max_messages=10,
+    )
+    assert all(not (isinstance(m, AIMessage) and m.tool_calls) for m in res2)
+    assert [m.content for m in res2] == ["hi", "sure", "thanks"]
+
+    # Case 3: Dangling AIMessage(tool_calls) without its ToolMessage is dropped
+    res3 = sanitize_message_history([HumanMessage(content="hi"), tc_ai_dangling, HumanMessage(content="retry")], max_messages=10)
+    assert [m.content for m in res3] == ["hi", "retry"]
+
+    # Case 4: Valid full cycle preserved intact
+    valid = [HumanMessage(content="find veg"), tc_ai_1, tm_1, tc_ai_2, tm_2, AIMessage(content="Found!")]
+    res4 = sanitize_message_history(valid, max_messages=20)
+    assert len(res4) == 6
+    assert isinstance(res4[0], HumanMessage)
+    assert isinstance(res4[1], AIMessage) and res4[1].tool_calls
+    assert isinstance(res4[2], ToolMessage)
+    assert isinstance(res4[3], AIMessage) and res4[3].tool_calls
+    assert isinstance(res4[4], ToolMessage)
+    assert isinstance(res4[5], AIMessage) and not res4[5].tool_calls
+
+    # Case 5: Long history > max_messages never opens on AIMessage or ToolMessage
+    long_hist = [HumanMessage(content="u0"), tc_ai_1, tm_1, AIMessage(content="a0")] * 8 + [HumanMessage(content="final")]
+    res5 = sanitize_message_history(long_hist, max_messages=20)
+    assert isinstance(res5[0], HumanMessage)
+    assert res5[-1].content == "final"
 
 
 @pytest.mark.asyncio
@@ -373,11 +421,26 @@ async def test_db_traps_confirmation_ownership_closed_highvalue_and_injection(mo
                 assert cart_after.restaurant_id == "R001"
                 assert len(cart_after.items) == 1
                 assert cart_after.total_paise > 200000
-                # Clear the synthetic ₹1 cap before proceeding to high-value preview test
+                # Clear the synthetic ₹1 cap before proceeding to multi-restaurant append test
                 cart_after_obj = await cart_service.get_or_create_cart(session, uid_b)
                 cart_after_obj.max_total = None
                 cart_after_obj.version += 1
                 await session.commit()
+
+                # Multi-restaurant cart test:
+                # 1. Without confirmation -> returns DIFFERENT_RESTAURANT warning and preserves cart
+                warn_res = await cart_service.add_to_cart(session, uid_b, other_dish.id, 1, mode="add")
+                assert not warn_res.ok and warn_res.error_code == "DIFFERENT_RESTAURANT"
+                assert "multiple restaurants" in (warn_res.message or "").lower()
+                # 2. With confirm_multi_restaurant=True -> appends alongside existing item!
+                appended = await cart_service.add_to_cart(
+                    session, uid_b, other_dish.id, 1, mode="add", confirm_multi_restaurant=True
+                )
+                assert appended.ok
+                assert len(appended.items) == 2
+                assert appended.restaurant_name and appended.restaurant_name.startswith("Multiple restaurants")
+                assert any("multiple restaurants" in w.lower() for w in appended.warnings)
+                assert appended.total_paise == add_b.total_paise + other_dish.price
 
             prev_b = await confirmation_service.preview_order(session, uid_b)
             assert prev_b.ok and prev_b.high_value is True and prev_b.confirmation_id

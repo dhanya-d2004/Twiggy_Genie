@@ -620,6 +620,9 @@ export function ChatView({ profile, onOrderPlaced }: ChatViewProps) {
                     <div className="font-semibold text-stone-800 truncate">{item.name}</div>
                     <div className="text-[11px] text-stone-500">
                       ₹{item.unit_price_rupees.toFixed(2)} · Spice {item.spice}/5
+                      {item.restaurant_name && cart.restaurant_name?.startsWith('Multiple restaurants') && (
+                        <span className="ml-1 text-twiggy-700 font-medium">· {item.restaurant_name}</span>
+                      )}
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">

@@ -54,6 +54,78 @@ class ThreadSessionState:
 MAX_STORED_MESSAGES = 30
 
 
+def sanitize_message_history(messages: list[BaseMessage], max_messages: int = 24) -> list[BaseMessage]:
+    """
+    Guarantee strict turn ordering required by Gemini tool calling:
+    - History always begins on a HumanMessage (never an AIMessage or ToolMessage).
+    - Every AIMessage with `tool_calls` must immediately follow a HumanMessage or ToolMessage,
+      and must have all matching ToolMessages immediately after it (otherwise dropped).
+    - Orphaned ToolMessages are dropped.
+    Self-heals any previously truncated or interrupted thread rows loaded from Postgres.
+    """
+    if not messages:
+        return []
+
+    sliced = list(messages[-max_messages:])
+    # 1. Start on the first HumanMessage so slicing never opens on AIMessage/ToolMessage
+    first_human = next((i for i, m in enumerate(sliced) if isinstance(m, HumanMessage)), None)
+    if first_human is None:
+        return []
+    sliced = sliced[first_human:]
+
+    # 2. Rebuild strictly valid turn sequence
+    out: list[BaseMessage] = []
+    i = 0
+    n = len(sliced)
+    while i < n:
+        msg = sliced[i]
+        if isinstance(msg, HumanMessage):
+            out.append(msg)
+            i += 1
+            continue
+
+        if isinstance(msg, ToolMessage):
+            # Orphaned ToolMessage outside an active tool_calls block
+            i += 1
+            continue
+
+        if isinstance(msg, AIMessage):
+            tcs = list(getattr(msg, "tool_calls", None) or [])
+            if not tcs:
+                out.append(msg)
+                i += 1
+                continue
+
+            # Gemini strictly requires function call turn immediately after user or function response
+            if not out or not isinstance(out[-1], (HumanMessage, ToolMessage)):
+                # Skip this invalid AIMessage(tool_calls) and any immediately following ToolMessages
+                i += 1
+                while i < n and isinstance(sliced[i], ToolMessage):
+                    i += 1
+                continue
+
+            expected_ids = {tc.get("id") for tc in tcs if tc.get("id")}
+            j = i + 1
+            tool_msgs: list[ToolMessage] = []
+            while j < n and isinstance(sliced[j], ToolMessage):
+                tool_msgs.append(sliced[j])  # type: ignore[arg-type]
+                j += 1
+
+            found_ids = {tm.tool_call_id for tm in tool_msgs}
+            # Keep the tool_call block only if complete (or if we're at the very end with all expected responses)
+            if tool_msgs and (not expected_ids or expected_ids.issubset(found_ids)):
+                out.append(msg)
+                out.extend(tool_msgs)
+            # Advance past the block regardless
+            i = j
+            continue
+
+        # Any unexpected message type (e.g. stray SystemMessage inside history) is skipped
+        i += 1
+
+    return out
+
+
 async def load_thread_state(user_id: int, thread_id: str) -> ThreadSessionState:
     """Load persisted conversation & confirmation-gate state from Postgres."""
     async with get_session_factory()() as session:
@@ -78,10 +150,7 @@ async def load_thread_state(user_id: int, thread_id: str) -> ThreadSessionState:
 
 async def save_thread_state(user_id: int, thread_id: str, state: ThreadSessionState) -> None:
     """Upsert conversation & confirmation-gate state into Postgres atomically."""
-    trimmed = state.messages[-MAX_STORED_MESSAGES:]
-    # Avoid starting history with an orphaned ToolMessage after truncation
-    while trimmed and isinstance(trimmed[0], ToolMessage):
-        trimmed.pop(0)
+    trimmed = sanitize_message_history(state.messages, max_messages=MAX_STORED_MESSAGES)
     try:
         serialized_msgs = messages_to_dict(trimmed)
     except Exception as exc:
@@ -360,8 +429,10 @@ async def run_genie_turn(
 
     sys_prompt = build_system_message(profile_dict, active_constraints, past_orders)
     tstate.messages.append(HumanMessage(content=user_message))
-    # Keep rolling history bounded so tokens stay lean
-    history = tstate.messages[-20:]
+    # Keep rolling history bounded AND strictly valid for Gemini function-call ordering
+    history = sanitize_message_history(tstate.messages, max_messages=20)
+    if not history:
+        history = [HumanMessage(content=user_message)]
     working_messages: list[BaseMessage] = [SystemMessage(content=sys_prompt)] + list(history)
 
     tool_calls_used = 0
