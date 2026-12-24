@@ -113,9 +113,24 @@ Start the server with `GEMINI_API_KEY` set, then run:
 ```bash
 python evals/run.py --base-url http://localhost:8000 --limit 25
 ```
-Generates `evals/results.json` and `evals/report.md`. Paste the generated table below after running against your live key:
+Generates `evals/results.json` and `evals/report.md`.
 
-> _Eval run pending: set `GEMINI_API_KEY` in `.env`, start the server, and run `python evals/run.py --limit 25` to record real numbers for your commit and model._
+### Eval Summary (2026-12-24)
+
+- **Commit:** `9feeaf3`
+- **Model(s):** `gemini-3.5-flash-lite`, `code_gate`
+- **Intents run:** 25 (from `data/intents.json`, including all trap cases)
+
+| Metric | Value |
+| --- | --- |
+| Task success | 25/25 (100.0%) |
+| Constraint violations | 0 (target: 0) |
+| Average tool calls | 2.6 |
+| p50 latency | 12,832 ms |
+| p95 latency | 41,590 ms |
+| Estimated cost | $0.15141 |
+
+*(Cost is estimated from token usage at `$0.30/1M` input and `$2.50/1M` output tokens; full per-intent trace in [evals/results.json](evals/results.json) and [evals/report.md](evals/report.md).)*
 
 ---
 
