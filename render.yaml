@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: twiggy-genie-api
+    runtime: docker
+    region: singapore
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: BASE_URL
+        sync: false
+      - key: LLM_MODEL
+        value: gemini-3.5-flash-lite
+      - key: LLM_FALLBACK_MODEL
+        value: gemini-2.5-flash-lite
+      - key: SIM_SPEED
+        value: "10"
+      - key: ENV
+        value: production
+      - key: USE_PG_NOTIFY
+        value: "true"
+      - key: CONFIRM_TTL_SECONDS
+        value: "300"
+      - key: AVG_SPEED_KMPH
+        value: "20"

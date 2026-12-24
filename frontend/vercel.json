@@ -1,0 +1,20 @@
+{
+  "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "https://YOUR_RENDER_BACKEND.onrender.com/api/:path*"
+    },
+    {
+      "source": "/mcp",
+      "destination": "https://YOUR_RENDER_BACKEND.onrender.com/mcp"
+    },
+    {
+      "source": "/health",
+      "destination": "https://YOUR_RENDER_BACKEND.onrender.com/health"
+    },
+    {
+      "source": "/(.*)",
+      "destination": "/index.html"
+    }
+  ]
+}
