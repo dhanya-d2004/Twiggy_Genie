@@ -10,6 +10,53 @@ An AI-first food ordering platform for 6 Indian cities (**Bengaluru, Mumbai, Del
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete system design, data model, guardrails, and known limits.
 
+### ✨ Highlights & Bonus Features Implemented
+- **🎤 Voice Ordering (Speech-In & Speech-Out):** Speak orders directly into Genie Chat (`SpeechRecognition` with live interim text, toggle-to-stop, inline error hints) and listen to replies & order updates aloud (`speechSynthesis` toggle with `en-IN → en-* → default` fallback and per-message replay).
+- **🇮🇳 Hinglish Ordering & Confirmations:** Understands Hinglish chat and confirms orders on `"haan"`, `"order kar do"`, `"kardo"`, `"hanji"` — while rejecting modified replies like `"yes but make it two"`.
+- **👥 Group Orders via Shared Link:** Hosts create a shareable `/group/{share_token}` link (no login needed for friends), host diet/allergen guardrails block unsafe guest additions automatically, and merging uses an atomic SQL claim + `mode="set"` to prevent double-merge bugs.
+- **🍽️ Multi-Restaurant Carts (with Warning):** Warns before combining dishes from different restaurants, then lets users append (`confirm_multi_restaurant=True`) or replace atomically (`replace_cart=True`).
+- **📡 Live Order Tracking in Chat (G3) + Preference Memory (G2) + Streaming Tool Trace (G1):** Real-time SSE status cards (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`) with `Last-Event-ID`/`since_id` reconnect replay, past-order memory (`"your usual"`), and collapsible tool-call rows.
+- **⚡ Persistent MCP Session Reuse:** One Streamable HTTP MCP session per chat turn (**2.22× faster** — 5 calls dropped from `8,120 ms` to `3,654 ms`).
+
+---
+
+## 📖 How to Use the App
+
+### 1. Sign Up & Safety Profile
+- Open the app and click **Create account** (choose your **diet**: Vegetarian / Jain / Eggetarian / Non-veg, **city**, **delivery address**, **default budget**, and **allergens** to block).
+- Update these anytime from the **Profile** tab. Saved diet and allergen rules can **never** be relaxed in chat or by restaurant descriptions.
+
+### 2. Order with Genie Chat (English or Hinglish)
+- Type or speak a request in **Genie Chat**, e.g.:
+  - *"order something spicy under ₹300 that arrives in 30 minutes, no peanuts, I'm vegetarian"*
+  - *"make it two"* / *"swap the paneer for something less spicy"*
+  - *"what is my usual order?"* (uses your past non-cancelled orders)
+- Expand any **tool-call row** to inspect arguments, latency, and exact results.
+- Watch the **Live Cart** panel update in real time along with active guardrail chips (`Veg`, `No peanut`, `Under ₹300`).
+- When ready, Genie shows an **Order Preview** card. Reply **`yes`**, **`confirm`**, **`haan`**, or **`order kar do`** (or click **Confirm & Place Order**). Orders above **₹2,000** require a **second explicit confirmation**.
+- Chat history and pending previews persist in Postgres across tab switches and page refreshes.
+
+### 3. Multi-Restaurant Carts
+- Adding a dish from a second restaurant triggers a **`DIFFERENT_RESTAURANT`** warning first.
+- Confirm to **keep existing items and append** (`confirm_multi_restaurant=True`), or ask to clear and switch (`replace_cart=True`). Both restaurants' opening hours and ETAs are checked automatically.
+
+### 4. Voice Ordering (Speech-In & Speech-Out)
+- **Speech-In:** Click the **microphone button** next to the chat input *(Chrome or Edge over HTTPS / `localhost`, mic permission allowed)*. Words appear live as you speak; click again to stop. Any mic/browser error shows clearly in a banner.
+- **Speech-Out:** Click **Voice Off / Voice On** in the chat header to have Genie read replies and live order-status updates aloud automatically (or click the small speaker icon on any assistant message to replay it).
+
+### 5. Group Orders (Shared Link — No Login for Friends)
+1. Go to the **Groups** tab, enter a title (e.g., *Team Lunch*), and click **Create link**.
+2. Click **Copy link** and share `/group/{share_token}` with friends.
+3. Friends open the link **without logging in**, enter their name, search open dishes in your city, and add items. Host diet & allergen guardrails are automatically enforced on every guest addition.
+4. Watch items and per-person subtotals auto-refresh live, then click **Merge into Cart** (atomic, exact quantities via `mode="set"`). Genie Chat opens with all items ready to preview & order.
+
+### 6. Live Order Tracking & Cancellation
+- After placing an order, status cards (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`) stream **directly into the chat** and on the **Orders** tab via SSE (with automatic reconnect replay).
+- Click **Cancel Order** on the **Orders** tab (or ask Genie) while status is **`PLACED`** or **`ACCEPTED`**.
+
+### 7. Connect External AI Assistants (MCP)
+- Open the **Connect Assistant** tab to create/revoke personal bearer tokens, copy the `/mcp` URL, and copy the ready-to-paste Claude Desktop (`mcp-remote`) config snippet.
+
 ---
 
 ## Quick Start (Local)

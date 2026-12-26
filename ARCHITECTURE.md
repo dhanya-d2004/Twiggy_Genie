@@ -28,6 +28,39 @@ Claude Desktop / Cursor / MCP Inspector          Browser (React + Tailwind)
                        PostgreSQL (Neon)
 ```
 
+## System Design — End-to-End Component Flows
+
+```text
+1. Chat Ordering & Confirmation Gate
+   Browser (POST /api/chat SSE)
+     -> LangGraph route node
+        |-- [pending_confirmation_id + clear yes] -> MCP place_order (code only!)
+        |      -> atomic SQL claim on confirmations -> orders + order_events -> clear cart
+        '-- [normal turn] -> open 1 persistent MCP session (async with TwiggyMCPClient)
+               -> Gemini LLM (place_order EXCLUDED) <-> MCP tools (search/menu/cart/preview)
+               -> persist sanitized history & preview state in Postgres (chat_threads)
+
+2. Group Orders (Shared Link)
+   Host (POST /api/group-orders) -> creates group_orders row with random share_token
+   Friends (GET/POST /api/group-orders/share/{token}*) -> no login; host check_dish() enforced
+   Host (POST /api/group-orders/{id}/merge)
+     -> atomic SQL claim (OPEN -> MERGED) -> add_to_cart(mode="set", confirm_multi_restaurant=True)
+     -> reverts to OPEN if empty or all items blocked
+
+3. Live Order Tracking & Simulator
+   asyncio simulator_loop (every 2s) -> SELECT ... FOR UPDATE SKIP LOCKED
+     -> advances PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED
+     -> inserts order_events row + SELECT pg_notify('order_events', payload)
+     -> order_notify_listener dispatches (deduped by event_id) to SSE queues
+     -> Browser EventSource (/api/orders/{id}/events) replays missed events via Last-Event-ID / ?since_id=
+
+4. Auth & Remote MCP
+   Signup/Login -> Argon2 via asyncio.to_thread() -> 32-byte random token (SHA-256 hash in api_tokens)
+   Web app -> HttpOnly, SameSite=Lax cookie (Secure in prod)
+   External MCP / evals -> Authorization: Bearer <token> -> DbTokenVerifier checks revoked_at & expires_at
+   No MCP tool accepts user_id; identity is derived strictly from the verified token.
+```
+
 ## Four Core Design Rules
 
 1. **Single service layer** (`backend/app/services/`): REST routes and MCP tools are thin wrappers over identical Python services so no guardrail can be bypassed through a second door.
