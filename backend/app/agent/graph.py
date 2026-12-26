@@ -313,248 +313,251 @@ async def run_genie_turn(
     """
     settings = get_settings()
     tstate = await load_thread_state(user_id, thread_id)
-    mcp_client = TwiggyMCPClient(bearer_token=bearer_token, request_id=request_id)
     max_tools = settings.max_tool_calls_per_turn
 
-    # ---------- ROUTE NODE (confirmation gate in code) ----------
-    if tstate.pending_confirmation_id and is_clear_yes(user_message):
-        conf_id = tstate.pending_confirmation_id
-        tstate.messages.append(HumanMessage(content=user_message))
-        t0 = time.perf_counter()
-        yield {"event": "tool_start", "data": {"name": "place_order", "args": {"confirmation_id": conf_id}}}
-        try:
-            res = await mcp_client.call_tool("place_order", {"confirmation_id": conf_id})
-        except Exception as exc:
-            dur_ms = int((time.perf_counter() - t0) * 1000)
-            yield {"event": "tool_end", "data": {"name": "place_order", "duration_ms": dur_ms, "summary": f"Error: {exc}", "ok": False}}
-            yield {"event": "error", "data": {"message": f"Failed to call place_order: {exc}"}}
-            return
+    # Open ONE persistent MCP Streamable HTTP session for the entire turn
+    # (reuses connection + initialize handshake across list_tools, view_cart, and every tool call)
+    try:
+        mcp_client = TwiggyMCPClient(bearer_token=bearer_token, request_id=request_id)
+        async with mcp_client:
+            # ---------- ROUTE NODE (confirmation gate in code) ----------
+            if tstate.pending_confirmation_id and is_clear_yes(user_message):
+                conf_id = tstate.pending_confirmation_id
+                tstate.messages.append(HumanMessage(content=user_message))
+                t0 = time.perf_counter()
+                yield {"event": "tool_start", "data": {"name": "place_order", "args": {"confirmation_id": conf_id}}}
+                try:
+                    res = await mcp_client.call_tool("place_order", {"confirmation_id": conf_id})
+                except Exception as exc:
+                    dur_ms = int((time.perf_counter() - t0) * 1000)
+                    yield {"event": "tool_end", "data": {"name": "place_order", "duration_ms": dur_ms, "summary": f"Error: {exc}", "ok": False}}
+                    yield {"event": "error", "data": {"message": f"Failed to call place_order: {exc}"}}
+                    return
 
-        dur_ms = int((time.perf_counter() - t0) * 1000)
-        yield {
-            "event": "tool_end",
-            "data": {
-                "name": "place_order",
-                "duration_ms": dur_ms,
-                "summary": _summarize_tool_result("place_order", res),
-                "ok": bool(res.get("ok")),
-                "error_code": res.get("error_code"),
-            },
-        }
+                dur_ms = int((time.perf_counter() - t0) * 1000)
+                yield {
+                    "event": "tool_end",
+                    "data": {
+                        "name": "place_order",
+                        "duration_ms": dur_ms,
+                        "summary": _summarize_tool_result("place_order", res),
+                        "ok": bool(res.get("ok")),
+                        "error_code": res.get("error_code"),
+                    },
+                }
 
-        if not res.get("ok") and res.get("error_code") == "RECONFIRM_REQUIRED":
-            new_id = res.get("confirmation_id")
-            tstate.pending_confirmation_id = new_id
-            tstate.awaiting_high_value = True
-            total_rs = res.get("total_rupees", 0)
-            reply = (
-                f"This is a high-value order of ₹{total_rs:.2f} (above ₹{settings.high_value_threshold_paise // 100}). "
-                f"Please confirm a second time by replying **yes** (or clicking Confirm) to place the order."
-            )
-            yield {
-                "event": "preview",
-                "data": {
-                    **(tstate.last_preview or {}),
-                    "confirmation_id": new_id,
-                    "high_value": True,
-                    "reconfirm_step": True,
-                    "total_rupees": total_rs,
-                },
-            }
-            tstate.messages.append(AIMessage(content=reply))
-            await save_thread_state(user_id, thread_id, tstate)
-            yield {"event": "token", "data": {"text": reply}}
-            yield {"event": "done", "data": {"thread_id": thread_id, "tool_calls": 1, "model": "code_gate", "input_tokens": 0, "output_tokens": 0}}
-            return
+                if not res.get("ok") and res.get("error_code") == "RECONFIRM_REQUIRED":
+                    new_id = res.get("confirmation_id")
+                    tstate.pending_confirmation_id = new_id
+                    tstate.awaiting_high_value = True
+                    total_rs = res.get("total_rupees", 0)
+                    reply = (
+                        f"This is a high-value order of ₹{total_rs:.2f} (above ₹{settings.high_value_threshold_paise // 100}). "
+                        f"Please confirm a second time by replying **yes** (or clicking Confirm) to place the order."
+                    )
+                    yield {
+                        "event": "preview",
+                        "data": {
+                            **(tstate.last_preview or {}),
+                            "confirmation_id": new_id,
+                            "high_value": True,
+                            "reconfirm_step": True,
+                            "total_rupees": total_rs,
+                        },
+                    }
+                    tstate.messages.append(AIMessage(content=reply))
+                    await save_thread_state(user_id, thread_id, tstate)
+                    yield {"event": "token", "data": {"text": reply}}
+                    yield {"event": "done", "data": {"thread_id": thread_id, "tool_calls": 1, "model": "code_gate", "input_tokens": 0, "output_tokens": 0}}
+                    return
 
-        if res.get("ok"):
-            tstate.pending_confirmation_id = None
-            tstate.awaiting_high_value = False
-            tstate.last_preview = None
-            order_id = res.get("order_id")
-            total_rs = res.get("total_rupees", 0)
-            status = res.get("status", "PLACED")
-            reply = f"Order **{order_id}** is **{status}**! Total: **₹{total_rs:.2f}**. Live status updates will appear below."
-            yield {"event": "order_status", "data": res}
-            # Refresh cart (now empty)
+                if res.get("ok"):
+                    tstate.pending_confirmation_id = None
+                    tstate.awaiting_high_value = False
+                    tstate.last_preview = None
+                    order_id = res.get("order_id")
+                    total_rs = res.get("total_rupees", 0)
+                    status = res.get("status", "PLACED")
+                    reply = f"Order **{order_id}** is **{status}**! Total: **₹{total_rs:.2f}**. Live status updates will appear below."
+                    yield {"event": "order_status", "data": res}
+                    # Refresh cart (now empty) over the SAME session
+                    try:
+                        cart_res = await mcp_client.call_tool("view_cart", {})
+                        yield {"event": "cart", "data": cart_res}
+                    except Exception:
+                        pass
+                    tstate.messages.append(AIMessage(content=reply))
+                    await save_thread_state(user_id, thread_id, tstate)
+                    yield {"event": "token", "data": {"text": reply}}
+                    yield {"event": "done", "data": {"thread_id": thread_id, "tool_calls": 1, "model": "code_gate", "input_tokens": 0, "output_tokens": 0}}
+                    return
+
+                # Confirmation failed (expired / cart changed / closed / etc.)
+                tstate.pending_confirmation_id = None
+                tstate.awaiting_high_value = False
+                reply = f"Could not place the order ({res.get('error_code')}): {res.get('message', '')} {res.get('next_step', '')}".strip()
+                tstate.messages.append(AIMessage(content=reply))
+                await save_thread_state(user_id, thread_id, tstate)
+                yield {"event": "token", "data": {"text": reply}}
+                yield {"event": "done", "data": {"thread_id": thread_id, "tool_calls": 1, "model": "code_gate", "input_tokens": 0, "output_tokens": 0}}
+                return
+
+            # ---------- AGENT LOOP (LangGraph: route -> model <-> tools -> respond) ----------
+            # User sent a non-yes message (e.g. "Yes but make it two"); clear pending preview id safely
+            if tstate.pending_confirmation_id and not is_clear_yes(user_message):
+                tstate.pending_confirmation_id = None
+                tstate.awaiting_high_value = False
+
+            raw_tools = await mcp_client.list_tools()
+
+            # NEVER expose place_order to the LLM
+            llm_tools = [
+                _convert_mcp_tool_for_llm(t)
+                for t in raw_tools
+                if t["name"] in ALLOWED_LLM_TOOLS
+            ]
+
+            profile_dict, past_orders = await _load_user_context_for_prompt(user_id)
+            # Fetch current cart constraints so prompt always reflects live DB state (reuses session!)
+            active_constraints = None
             try:
-                cart_res = await mcp_client.call_tool("view_cart", {})
-                yield {"event": "cart", "data": cart_res}
+                cart_now = await mcp_client.call_tool("view_cart", {})
+                if isinstance(cart_now, dict) and cart_now.get("ok"):
+                    active_constraints = cart_now.get("active_constraints")
             except Exception:
                 pass
-            tstate.messages.append(AIMessage(content=reply))
+
+            sys_prompt = build_system_message(profile_dict, active_constraints, past_orders)
+            tstate.messages.append(HumanMessage(content=user_message))
+            # Keep rolling history bounded AND strictly valid for Gemini function-call ordering
+            history = sanitize_message_history(tstate.messages, max_messages=20)
+            if not history:
+                history = [HumanMessage(content=user_message)]
+            working_messages: list[BaseMessage] = [SystemMessage(content=sys_prompt)] + list(history)
+
+            tool_calls_used = 0
+            total_in_tok = 0
+            total_out_tok = 0
+            model_used = settings.llm_model
+            final_reply = ""
+
+            # Define LangGraph nodes around this turn (streaming events out via loop)
+            while True:
+                try:
+                    llm_res = await invoke_with_fallback(
+                        working_messages,
+                        tools=llm_tools if tool_calls_used < max_tools else None,
+                    )
+                except Exception as exc:
+                    yield {"event": "error", "data": {"message": str(exc)}}
+                    return
+
+                model_used = llm_res.model_used
+                total_in_tok += llm_res.input_tokens
+                total_out_tok += llm_res.output_tokens
+                ai_msg = llm_res.message
+                working_messages.append(ai_msg)
+                tstate.messages.append(ai_msg)
+
+                requested_calls = list(getattr(ai_msg, "tool_calls", None) or [])
+                if not requested_calls:
+                    final_reply = _extract_text_from_ai_message(ai_msg)
+                    break
+
+                for tc in requested_calls:
+                    if tool_calls_used >= max_tools:
+                        tm = ToolMessage(
+                            content=json.dumps({"ok": False, "error_code": "TOOL_LIMIT", "message": "Reached max tool calls for this turn."}),
+                            tool_call_id=tc.get("id", "limit"),
+                            name=tc.get("name", "unknown"),
+                        )
+                        working_messages.append(tm)
+                        tstate.messages.append(tm)
+                        continue
+
+                    t_name = tc.get("name", "")
+                    t_args = tc.get("args") or {}
+                    t_id = tc.get("id") or f"tc_{tool_calls_used}"
+
+                    # Hard code guard: block place_order even if a model hallucinates calling it
+                    if t_name not in ALLOWED_LLM_TOOLS:
+                        blocked = {
+                            "ok": False,
+                            "error_code": "TOOL_FORBIDDEN",
+                            "message": f"Tool '{t_name}' is not available to the model. Use preview_order and wait for explicit user confirmation.",
+                        }
+                        tm = ToolMessage(content=json.dumps(blocked), tool_call_id=t_id, name=t_name)
+                        working_messages.append(tm)
+                        tstate.messages.append(tm)
+                        continue
+
+                    tool_calls_used += 1
+                    yield {"event": "tool_start", "data": {"name": t_name, "args": t_args}}
+                    t0 = time.perf_counter()
+                    try:
+                        tool_res = await mcp_client.call_tool(t_name, t_args)
+                    except Exception as exc:
+                        tool_res = {"ok": False, "error_code": "TOOL_ERROR", "message": str(exc)}
+                    dur_ms = int((time.perf_counter() - t0) * 1000)
+
+                    yield {
+                        "event": "tool_end",
+                        "data": {
+                            "name": t_name,
+                            "duration_ms": dur_ms,
+                            "summary": _summarize_tool_result(t_name, tool_res),
+                            "ok": bool(tool_res.get("ok", True)),
+                            "error_code": tool_res.get("error_code"),
+                            "result": tool_res,
+                        },
+                    }
+
+                    if t_name == "search_restaurants" and tool_res.get("ok"):
+                        tstate.last_search_results = tool_res.get("restaurants", [])
+                    elif t_name == "add_to_cart":
+                        if tool_res.get("ok"):
+                            yield {"event": "cart", "data": tool_res}
+                    elif t_name == "view_cart" and tool_res.get("ok"):
+                        yield {"event": "cart", "data": tool_res}
+                    elif t_name == "preview_order" and tool_res.get("ok"):
+                        tstate.pending_confirmation_id = tool_res.get("confirmation_id")
+                        tstate.awaiting_high_value = bool(tool_res.get("high_value"))
+                        tstate.last_preview = tool_res
+                        yield {"event": "preview", "data": tool_res}
+                    elif t_name in {"track_order", "cancel_order"} and tool_res.get("ok"):
+                        yield {"event": "order_status", "data": tool_res}
+
+                    tm = ToolMessage(
+                        content=json.dumps(tool_res, ensure_ascii=False),
+                        tool_call_id=t_id,
+                        name=t_name,
+                    )
+                    working_messages.append(tm)
+                    tstate.messages.append(tm)
+
+            # Persist updated thread state (messages + pending confirmation id) to Postgres
             await save_thread_state(user_id, thread_id, tstate)
-            yield {"event": "token", "data": {"text": reply}}
-            yield {"event": "done", "data": {"thread_id": thread_id, "tool_calls": 1, "model": "code_gate", "input_tokens": 0, "output_tokens": 0}}
-            return
 
-        # Confirmation failed (expired / cart changed / closed / etc.)
-        tstate.pending_confirmation_id = None
-        tstate.awaiting_high_value = False
-        reply = f"Could not place the order ({res.get('error_code')}): {res.get('message', '')} {res.get('next_step', '')}".strip()
-        tstate.messages.append(AIMessage(content=reply))
-        await save_thread_state(user_id, thread_id, tstate)
-        yield {"event": "token", "data": {"text": reply}}
-        yield {"event": "done", "data": {"thread_id": thread_id, "tool_calls": 1, "model": "code_gate", "input_tokens": 0, "output_tokens": 0}}
-        return
-
-    # ---------- AGENT LOOP (LangGraph: route -> model <-> tools -> respond) ----------
-    # User sent a non-yes message (e.g. "Yes but make it two"); clear pending preview id safely
-    if tstate.pending_confirmation_id and not is_clear_yes(user_message):
-        tstate.pending_confirmation_id = None
-        tstate.awaiting_high_value = False
-
-    try:
-        raw_tools = await mcp_client.list_tools()
-    except Exception as exc:
-        yield {"event": "error", "data": {"message": f"Unable to connect to MCP server: {exc}"}}
-        return
-
-    # NEVER expose place_order to the LLM
-    llm_tools = [
-        _convert_mcp_tool_for_llm(t)
-        for t in raw_tools
-        if t["name"] in ALLOWED_LLM_TOOLS
-    ]
-
-    profile_dict, past_orders = await _load_user_context_for_prompt(user_id)
-    # Fetch current cart constraints so prompt always reflects live DB state
-    active_constraints = None
-    try:
-        cart_now = await mcp_client.call_tool("view_cart", {})
-        if isinstance(cart_now, dict) and cart_now.get("ok"):
-            active_constraints = cart_now.get("active_constraints")
-    except Exception:
-        pass
-
-    sys_prompt = build_system_message(profile_dict, active_constraints, past_orders)
-    tstate.messages.append(HumanMessage(content=user_message))
-    # Keep rolling history bounded AND strictly valid for Gemini function-call ordering
-    history = sanitize_message_history(tstate.messages, max_messages=20)
-    if not history:
-        history = [HumanMessage(content=user_message)]
-    working_messages: list[BaseMessage] = [SystemMessage(content=sys_prompt)] + list(history)
-
-    tool_calls_used = 0
-    total_in_tok = 0
-    total_out_tok = 0
-    model_used = settings.llm_model
-    final_reply = ""
-
-    # Define LangGraph nodes around this turn (streaming events out via loop)
-    while True:
-        try:
-            llm_res = await invoke_with_fallback(
-                working_messages,
-                tools=llm_tools if tool_calls_used < max_tools else None,
-            )
-        except Exception as exc:
-            yield {"event": "error", "data": {"message": str(exc)}}
-            return
-
-        model_used = llm_res.model_used
-        total_in_tok += llm_res.input_tokens
-        total_out_tok += llm_res.output_tokens
-        ai_msg = llm_res.message
-        working_messages.append(ai_msg)
-        tstate.messages.append(ai_msg)
-
-        requested_calls = list(getattr(ai_msg, "tool_calls", None) or [])
-        if not requested_calls:
-            final_reply = _extract_text_from_ai_message(ai_msg)
-            break
-
-        for tc in requested_calls:
-            if tool_calls_used >= max_tools:
-                tm = ToolMessage(
-                    content=json.dumps({"ok": False, "error_code": "TOOL_LIMIT", "message": "Reached max tool calls for this turn."}),
-                    tool_call_id=tc.get("id", "limit"),
-                    name=tc.get("name", "unknown"),
-                )
-                working_messages.append(tm)
-                tstate.messages.append(tm)
-                continue
-
-            t_name = tc.get("name", "")
-            t_args = tc.get("args") or {}
-            t_id = tc.get("id") or f"tc_{tool_calls_used}"
-
-            # Hard code guard: block place_order even if a model hallucinates calling it
-            if t_name not in ALLOWED_LLM_TOOLS:
-                blocked = {
-                    "ok": False,
-                    "error_code": "TOOL_FORBIDDEN",
-                    "message": f"Tool '{t_name}' is not available to the model. Use preview_order and wait for explicit user confirmation.",
-                }
-                tm = ToolMessage(content=json.dumps(blocked), tool_call_id=t_id, name=t_name)
-                working_messages.append(tm)
-                tstate.messages.append(tm)
-                continue
-
-            tool_calls_used += 1
-            yield {"event": "tool_start", "data": {"name": t_name, "args": t_args}}
-            t0 = time.perf_counter()
-            try:
-                tool_res = await mcp_client.call_tool(t_name, t_args)
-            except Exception as exc:
-                tool_res = {"ok": False, "error_code": "TOOL_ERROR", "message": str(exc)}
-            dur_ms = int((time.perf_counter() - t0) * 1000)
+            # Stream final text cleanly in small chunks for responsive UI
+            if final_reply:
+                chunk_size = 24
+                for i in range(0, len(final_reply), chunk_size):
+                    yield {"event": "token", "data": {"text": final_reply[i : i + chunk_size]}}
 
             yield {
-                "event": "tool_end",
+                "event": "done",
                 "data": {
-                    "name": t_name,
-                    "duration_ms": dur_ms,
-                    "summary": _summarize_tool_result(t_name, tool_res),
-                    "ok": bool(tool_res.get("ok", True)),
-                    "error_code": tool_res.get("error_code"),
-                    "result": tool_res,
+                    "thread_id": thread_id,
+                    "tool_calls": tool_calls_used,
+                    "model": model_used,
+                    "input_tokens": total_in_tok,
+                    "output_tokens": total_out_tok,
+                    "pending_confirmation_id": tstate.pending_confirmation_id,
                 },
             }
-
-            if t_name == "search_restaurants" and tool_res.get("ok"):
-                tstate.last_search_results = tool_res.get("restaurants", [])
-            elif t_name == "add_to_cart":
-                if tool_res.get("ok"):
-                    yield {"event": "cart", "data": tool_res}
-            elif t_name == "view_cart" and tool_res.get("ok"):
-                yield {"event": "cart", "data": tool_res}
-            elif t_name == "preview_order" and tool_res.get("ok"):
-                tstate.pending_confirmation_id = tool_res.get("confirmation_id")
-                tstate.awaiting_high_value = bool(tool_res.get("high_value"))
-                tstate.last_preview = tool_res
-                yield {"event": "preview", "data": tool_res}
-            elif t_name in {"track_order", "cancel_order"} and tool_res.get("ok"):
-                yield {"event": "order_status", "data": tool_res}
-
-            tm = ToolMessage(
-                content=json.dumps(tool_res, ensure_ascii=False),
-                tool_call_id=t_id,
-                name=t_name,
-            )
-            working_messages.append(tm)
-            tstate.messages.append(tm)
-
-    # Persist updated thread state (messages + pending confirmation id) to Postgres
-    await save_thread_state(user_id, thread_id, tstate)
-
-    # Stream final text cleanly in small chunks for responsive UI
-    if final_reply:
-        chunk_size = 24
-        for i in range(0, len(final_reply), chunk_size):
-            yield {"event": "token", "data": {"text": final_reply[i : i + chunk_size]}}
-
-    yield {
-        "event": "done",
-        "data": {
-            "thread_id": thread_id,
-            "tool_calls": tool_calls_used,
-            "model": model_used,
-            "input_tokens": total_in_tok,
-            "output_tokens": total_out_tok,
-            "pending_confirmation_id": tstate.pending_confirmation_id,
-        },
-    }
+    except Exception as exc:
+        logger.warning("MCP session error (req_id=%s): %s", request_id, exc)
+        yield {"event": "error", "data": {"message": f"Unable to connect to MCP server: {exc}"}}
 
 
 def _dummy_build_state_graph() -> Any:

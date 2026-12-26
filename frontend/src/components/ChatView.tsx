@@ -14,6 +14,8 @@ import {
   ShoppingBag,
   Sparkles,
   Trash2,
+  Volume2,
+  VolumeX,
   Wrench,
 } from 'lucide-react';
 import { api, streamChat } from '../api';
@@ -191,9 +193,115 @@ export function ChatView({ profile, onOrderPlaced, cartRefreshKey = 0 }: ChatVie
     eta_at?: string;
   } | null>(null);
   const [listening, setListening] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [voiceOutEnabled, setVoiceOutEnabled] = useState(() => localStorage.getItem('twiggy_voice_out') === 'true');
+  const voiceOutRef = useRef(voiceOutEnabled);
+  const recognitionRef = useRef<{ stop: () => void; abort: () => void } | null>(null);
+  const utterRef = useRef<SpeechSynthesisUtterance | null>(null);
+  const speakTimerRef = useRef<number | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const sseRef = useRef<EventSource | null>(null);
   const seenStatusesRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    voiceOutRef.current = voiceOutEnabled;
+    localStorage.setItem('twiggy_voice_out', String(voiceOutEnabled));
+    if (!voiceOutEnabled && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      if (speakTimerRef.current) window.clearTimeout(speakTimerRef.current);
+      window.speechSynthesis.cancel();
+    }
+  }, [voiceOutEnabled]);
+
+  // Preload browser TTS voices (Chrome loads them asynchronously)
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    window.speechSynthesis.getVoices();
+    const onVoices = () => window.speechSynthesis.getVoices();
+    window.speechSynthesis.addEventListener?.('voiceschanged', onVoices);
+    return () => {
+      window.speechSynthesis.removeEventListener?.('voiceschanged', onVoices);
+    };
+  }, []);
+
+  const pickVoice = (): SpeechSynthesisVoice | null => {
+    const voices = window.speechSynthesis.getVoices();
+    if (!voices || voices.length === 0) return null;
+    return (
+      voices.find((v) => v.lang.toLowerCase() === 'en-in') ||
+      voices.find((v) => v.lang.toLowerCase().startsWith('en-')) ||
+      voices.find((v) => v.default) ||
+      voices[0]
+    );
+  };
+
+  const speakText = (raw: string, force = false) => {
+    if (!force && !voiceOutRef.current) return;
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      if (force) setVoiceError('Voice output is not supported in this browser.');
+      return;
+    }
+    const clean = raw
+      .replace(/[*_`#>~]+/g, ' ')
+      .replace(/₹/g, 'rupees ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!clean) return;
+
+    const synth = window.speechSynthesis;
+    const doSpeak = () => {
+      try {
+        synth.resume();
+        const utter = new SpeechSynthesisUtterance(clean.slice(0, 600));
+        const chosen = pickVoice();
+        if (chosen) {
+          utter.voice = chosen;
+          utter.lang = chosen.lang;
+        } else {
+          utter.lang = 'en-US';
+        }
+        utter.rate = 1.0;
+        utter.pitch = 1.0;
+        utter.onerror = (e) => {
+          if (e.error !== 'canceled' && e.error !== 'interrupted') {
+            setVoiceError(`Voice output error: ${e.error}`);
+          }
+        };
+        utter.onend = () => {
+          if (utterRef.current === utter) utterRef.current = null;
+        };
+        // Keep strong ref so Chromium does not garbage-collect utterance mid-speech
+        utterRef.current = utter;
+        synth.speak(utter);
+      } catch (err) {
+        setVoiceError(err instanceof Error ? err.message : 'Voice output failed.');
+      }
+    };
+
+    if (speakTimerRef.current) window.clearTimeout(speakTimerRef.current);
+    // Avoid Chromium race where cancel() + immediate speak() silently drops the utterance
+    if (synth.speaking || synth.pending) {
+      synth.cancel();
+      speakTimerRef.current = window.setTimeout(doSpeak, 80);
+    } else {
+      doSpeak();
+    }
+  };
+
+  const toggleVoiceOut = () => {
+    setVoiceError(null);
+    setVoiceOutEnabled((prev) => {
+      const next = !prev;
+      voiceOutRef.current = next;
+      if (next) {
+        // Unlock Chromium speechSynthesis inside user click gesture & confirm audio works
+        speakText('Voice replies enabled.', true);
+      } else if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        if (speakTimerRef.current) window.clearTimeout(speakTimerRef.current);
+        window.speechSynthesis.cancel();
+      }
+      return next;
+    });
+  };
 
   const pushOrderStatusToChat = (orderId: string, status: string, etaAt?: string) => {
     if (!orderId || !status) return;
@@ -202,6 +310,7 @@ export function ChatView({ profile, onOrderPlaced, cartRefreshKey = 0 }: ChatVie
     if (seenStatusesRef.current.has(dedupKey)) return;
     seenStatusesRef.current.add(dedupKey);
     const label = ORDER_STATUS_TEXT[status] || `Order status updated to ${status}.`;
+    speakText(label);
     setMessages((prev) => [
       ...prev,
       {
@@ -263,6 +372,11 @@ export function ChatView({ profile, onOrderPlaced, cartRefreshKey = 0 }: ChatVie
 
     return () => {
       sseRef.current?.close();
+      recognitionRef.current?.abort();
+      if (speakTimerRef.current) window.clearTimeout(speakTimerRef.current);
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
     };
   }, [storageKey]);
 
@@ -298,10 +412,12 @@ export function ChatView({ profile, onOrderPlaced, cartRefreshKey = 0 }: ChatVie
     setMessages((prev) => [...prev, userMsg, assistantMsg]);
     setStreaming(true);
 
+    let fullReply = '';
     try {
       await streamChat(text, threadId, (ev) => {
         if (ev.event === 'token') {
           const chunk = String(ev.data.text || '');
+          fullReply += chunk;
           setMessages((prev) =>
             prev.map((m) => (m.id === assistantId ? { ...m, content: m.content + chunk } : m)),
           );
@@ -368,10 +484,14 @@ export function ChatView({ profile, onOrderPlaced, cartRefreshKey = 0 }: ChatVie
       setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, error: msg } : m)));
     } finally {
       setStreaming(false);
+      if (fullReply.trim()) speakText(fullReply);
     }
   };
 
   const handleReset = async () => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
     await api.resetChat(threadId);
     setMessages([]);
     const fresh = `web_${profile.user_id}_${Date.now()}`;
@@ -395,31 +515,84 @@ export function ChatView({ profile, onOrderPlaced, cartRefreshKey = 0 }: ChatVie
   };
 
   const handleVoiceInput = () => {
-    // Browser Web Speech API (bonus voice ordering)
+    setVoiceError(null);
+    // Click again while listening to stop cleanly
+    if (listening && recognitionRef.current) {
+      recognitionRef.current.stop();
+      return;
+    }
+
     const SR = (window as unknown as { SpeechRecognition?: new () => unknown; webkitSpeechRecognition?: new () => unknown }).SpeechRecognition ||
       (window as unknown as { webkitSpeechRecognition?: new () => unknown }).webkitSpeechRecognition;
     if (!SR) {
-      alert('Speech recognition is not supported in this browser.');
+      setVoiceError('Speech recognition requires Chrome or Edge over HTTPS or localhost.');
       return;
     }
-    const rec = new SR() as {
+
+    type SRInstance = {
       lang: string;
+      continuous: boolean;
       interimResults: boolean;
-      onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
+      maxAlternatives: number;
+      onresult: (e: {
+        resultIndex: number;
+        results: ArrayLike<{ isFinal?: boolean } & ArrayLike<{ transcript: string }>>;
+      }) => void;
       onend: () => void;
-      onerror: () => void;
+      onerror: (e: { error?: string }) => void;
       start: () => void;
+      stop: () => void;
+      abort: () => void;
     };
-    rec.lang = 'en-IN';
-    rec.interimResults = false;
-    setListening(true);
-    rec.onresult = (e) => {
-      const transcript = e.results?.[0]?.[0]?.transcript || '';
-      if (transcript) setInput(transcript);
-    };
-    rec.onend = () => setListening(false);
-    rec.onerror = () => setListening(false);
-    rec.start();
+
+    try {
+      const rec = new SR() as SRInstance;
+      rec.lang = 'en-IN';
+      rec.continuous = false;
+      rec.interimResults = true;
+      rec.maxAlternatives = 1;
+
+      rec.onresult = (e) => {
+        let finalText = '';
+        let interimText = '';
+        for (let i = 0; i < e.results.length; i++) {
+          const t = e.results[i]?.[0]?.transcript || '';
+          if (e.results[i]?.isFinal) finalText += t;
+          else interimText += t;
+        }
+        const text = (finalText || interimText).trim();
+        if (text) setInput(text);
+      };
+
+      rec.onerror = (e) => {
+        setListening(false);
+        recognitionRef.current = null;
+        const code = e?.error || 'unknown';
+        const hints: Record<string, string> = {
+          'not-allowed': 'Microphone permission denied. Allow mic access in your browser address bar.',
+          'service-not-allowed': 'Speech service blocked by browser or insecure origin (use HTTPS/localhost).',
+          'audio-capture': 'No microphone detected. Check your input device.',
+          'no-speech': 'No speech heard. Try speaking closer to the mic.',
+          network: 'Network error during speech recognition (requires internet in Chrome).',
+        };
+        if (code !== 'aborted') {
+          setVoiceError(hints[code] || `Voice input error: ${code}`);
+        }
+      };
+
+      rec.onend = () => {
+        setListening(false);
+        recognitionRef.current = null;
+      };
+
+      recognitionRef.current = rec;
+      setListening(true);
+      rec.start();
+    } catch (err) {
+      setListening(false);
+      recognitionRef.current = null;
+      setVoiceError(err instanceof Error ? err.message : 'Could not start microphone.');
+    }
   };
 
   const activeConstraints = cart?.active_constraints || {
@@ -445,13 +618,28 @@ export function ChatView({ profile, onOrderPlaced, cartRefreshKey = 0 }: ChatVie
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={handleReset}
-            className="flex items-center gap-1.5 text-xs font-medium text-stone-500 hover:text-stone-800 px-2.5 py-1.5 rounded-lg hover:bg-stone-200/60 transition"
-          >
-            <RotateCcw className="w-3.5 h-3.5" /> New chat
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={toggleVoiceOut}
+              title={voiceOutEnabled ? 'Mute voice replies' : 'Read replies aloud (speech out)'}
+              className={`flex items-center gap-1 text-xs font-medium px-2.5 py-1.5 rounded-lg border transition ${
+                voiceOutEnabled
+                  ? 'border-twiggy-300 bg-twiggy-50 text-twiggy-700'
+                  : 'border-transparent text-stone-500 hover:text-stone-800 hover:bg-stone-200/60'
+              }`}
+            >
+              {voiceOutEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+              <span className="hidden sm:inline">{voiceOutEnabled ? 'Voice On' : 'Voice Off'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleReset}
+              className="flex items-center gap-1.5 text-xs font-medium text-stone-500 hover:text-stone-800 px-2.5 py-1.5 rounded-lg hover:bg-stone-200/60 transition"
+            >
+              <RotateCcw className="w-3.5 h-3.5" /> New chat
+            </button>
+          </div>
         </div>
 
         {activeOrderStatus && (
@@ -544,6 +732,16 @@ export function ChatView({ profile, onOrderPlaced, cartRefreshKey = 0 }: ChatVie
                         <span className="w-1.5 h-1.5 rounded-full bg-stone-400 animate-bounce [animation-delay:240ms]" />
                       </span>
                     )}
+                    {m.role === 'assistant' && m.content && (
+                      <button
+                        type="button"
+                        onClick={() => speakText(m.content, true)}
+                        title="Read this message aloud"
+                        className="ml-2 inline-flex align-middle text-stone-400 hover:text-twiggy-600 transition"
+                      >
+                        <Volume2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
                 ) : null}
 
@@ -566,6 +764,19 @@ export function ChatView({ profile, onOrderPlaced, cartRefreshKey = 0 }: ChatVie
           <div ref={bottomRef} />
         </div>
 
+        {voiceError && (
+          <div className="px-4 py-2 border-t border-amber-200 bg-amber-50 text-amber-800 text-xs flex items-center justify-between gap-2">
+            <span>{voiceError}</span>
+            <button
+              type="button"
+              onClick={() => setVoiceError(null)}
+              className="text-[11px] font-semibold underline shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -576,7 +787,7 @@ export function ChatView({ profile, onOrderPlaced, cartRefreshKey = 0 }: ChatVie
           <button
             type="button"
             onClick={handleVoiceInput}
-            title="Voice input"
+            title={listening ? 'Stop listening' : 'Voice input (Chrome/Edge)'}
             className={`p-2.5 rounded-xl border transition ${
               listening
                 ? 'border-red-300 bg-red-50 text-red-600 animate-pulse'

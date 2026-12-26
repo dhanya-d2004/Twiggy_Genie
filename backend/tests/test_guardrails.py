@@ -35,6 +35,7 @@ from backend.app.agent.graph import (
     sanitize_message_history,
     save_thread_state,
 )
+from backend.app.agent.mcp_client import TwiggyMCPClient, _extract_tool_result
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 # Automatically route integration tests to TEST_DATABASE_URL when provided
@@ -243,6 +244,47 @@ async def test_argon2_async_offload():
     hashed = await hash_password_async(pw)
     assert await verify_password_async(pw, hashed) is True
     assert await verify_password_async("wrong-pass", hashed) is False
+
+
+def test_mcp_client_headers_and_result_extraction():
+    cli = TwiggyMCPClient(bearer_token="tok_abc", mcp_url="http://localhost:8000/mcp", request_id="req_123")
+    hdrs = cli._headers()
+    assert hdrs["Authorization"] == "Bearer tok_abc"
+    assert hdrs["X-Request-ID"] == "req_123"
+
+    @dataclass
+    class FakeBlock:
+        text: str
+
+    @dataclass
+    class FakeRes:
+        structured_content: dict | None = None
+        content: list | None = None
+        is_error: bool = False
+
+    # Structured content preferred
+    assert _extract_tool_result(FakeRes(structured_content={"ok": True, "items": []})) == {"ok": True, "items": []}
+    # JSON text block fallback
+    assert _extract_tool_result(FakeRes(content=[FakeBlock(text='{"ok": false, "error_code": "ALLERGEN_BLOCKED"}')])) == {
+        "ok": False,
+        "error_code": "ALLERGEN_BLOCKED",
+    }
+    # Plain text error fallback
+    assert _extract_tool_result(FakeRes(content=[FakeBlock(text="boom")], is_error=True)) == {"ok": False, "message": "boom"}
+    # Empty response fallback
+    assert _extract_tool_result(FakeRes(content=[], is_error=False)) == {"ok": True}
+    # Non-dict JSON wrapped cleanly
+    assert _extract_tool_result(FakeRes(content=[FakeBlock(text="[1, 2, 3]")])) == {"ok": True, "data": [1, 2, 3]}
+
+
+@pytest.mark.asyncio
+async def test_mcp_client_aexit_handles_cleanup_gracefully():
+    cli = TwiggyMCPClient(bearer_token="tok_abc", mcp_url="http://127.0.0.1:9/mcp", timeout=1.0)
+    with pytest.raises(Exception):
+        async with cli:
+            pass
+    assert cli._active_session is None
+    assert cli._stack is None
 
 
 @pytest.mark.asyncio

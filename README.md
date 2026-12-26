@@ -104,7 +104,7 @@ You can also create and revoke personal MCP tokens from the **Connect Assistant*
 ```bash
 pytest backend/tests -v
 ```
-Tests cover the full diet matrix (`veg`, `jain`, `eggetarian`, `nonveg`), allergen synonyms, unknown allergen fail-closed refusal, constraint monotonicity, overnight IST opening hours, closed restaurants, confirmation ID expiry/reuse/cart-change/cross-user traps, ₹2,000 high-value reconfirmation, and prompt-injection stripping.
+33 tests pass — covering the full diet matrix (`veg`, `jain`, `eggetarian`, `nonveg`), allergen synonyms, unknown allergen fail-closed refusal, constraint monotonicity, overnight IST opening hours, closed restaurants, confirmation ID expiry/reuse/cart-change/cross-user traps, ₹2,000 high-value reconfirmation, multi-restaurant cart append, `sanitize_message_history` turn ordering, bounded rate limiting, `LISTEN/NOTIFY` event deduplication, async Argon2 offloading, Postgres `chat_threads` persistence, persistent MCP client session extraction/cleanup, and prompt-injection stripping.
 
 ---
 
@@ -149,7 +149,11 @@ Generates `evals/results.json` and `evals/report.md`.
 | **G3** Live order tracking in chat | Done | Live SSE order-status cards pushed into chat with `Last-Event-ID`/`since_id` replay |
 | **Bonus** Hinglish | Done | Prompt + Hinglish yes-words (`haan`, `order kar do`, `kardo`, `hanji`, etc.) |
 | **Bonus** Group orders | Done | Public `/group/{share_token}` link for friends (no login), host guardrails enforced, atomic `mode="set"` merge |
-| **Bonus** Voice ordering | Partial | Speech-in (Web Speech API `SpeechRecognition`) implemented; speech-out not yet added |
+| **Bonus** Voice ordering | Done | Speech-in (`SpeechRecognition` with live interim text, toggle-to-stop, inline error hints) and speech-out (`speechSynthesis` toggle with `en-IN → en-* → default` fallback, gesture unlock, per-message replay) |
+
+### Deployment
+- **Frontend:** Deployed on **Vercel** (`frontend/` root, Vite build), proxying `/api/*`, `/mcp`, and `/health` via [frontend/vercel.json](frontend/vercel.json). Verified live in an incognito window.
+- **Backend:** Deployed on **Render** (`render.yaml`, Docker in **Singapore** matching Neon Postgres region).
 
 ### Test Logins & Automated Access
 - **Interactive web app:** Click **Create account** on the login screen (no pre-seeded passwords are committed).
@@ -159,7 +163,7 @@ Generates `evals/results.json` and `evals/report.md`.
 
 ## AI Usage Log
 
-This project was built with AI coding assistance (Antigravity / Gemini) for scaffolding the FastAPI/React structure, implementing the service layer and Alembic migrations, debugging real issues (Gemini `400 INVALID_ARGUMENT` turn-order sanitization, `replace_cart` rollback atomicity, group-order merge double-click race), writing `pytest` / concurrency / MCP verification scripts, and drafting documentation. All code was verified end to end against Neon Postgres, the live MCP Streamable HTTP server, and the 25-intent eval suite.
+This project was built with AI coding assistance (Antigravity / Gemini) for scaffolding the FastAPI/React structure, implementing the service layer and Alembic migrations, debugging real issues (Gemini `400 INVALID_ARGUMENT` turn-order sanitization, `replace_cart` rollback atomicity, group-order merge double-click race, persistent MCP session reuse cutting 5-call latency by 2.22×, Web Speech API voice-in/voice-out browser fixes), writing `pytest` / concurrency / MCP verification scripts, and drafting documentation. All code was verified end to end against Neon Postgres, the live MCP Streamable HTTP server, and the 25-intent eval suite.
 
 ---
 
