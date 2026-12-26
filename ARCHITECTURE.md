@@ -41,9 +41,9 @@ All money is stored as **integer paise** (`price * 100`). All timestamps are sto
 
 Original dataset IDs (`R001`–`R120`, `D0001`–`D3000`) are preserved.
 
-Key tables: `users`, `profiles`, `api_tokens`, `restaurants`, `dishes`, `carts`, `cart_items`, `confirmations`, `orders`, `order_items`, `order_events`, `chat_threads`.
+Key tables: `users`, `profiles`, `api_tokens`, `restaurants`, `dishes`, `carts`, `cart_items`, `confirmations`, `orders`, `order_items`, `order_events`, `chat_threads`, `group_orders`, `group_order_items`.
 
-Database migrations are managed with **Alembic** (`alembic.ini`, `alembic/env.py`, `alembic/versions/0001_initial_schema.py`), while `init_db()` remains idempotent for local/container startup.
+Database migrations are managed with **Alembic** (`alembic.ini`, `alembic/env.py`, `alembic/versions/0001_initial_schema.py`, `alembic/versions/0002_group_orders.py`), while `init_db()` remains idempotent for local/container startup.
 
 Indexes:
 - `dishes(restaurant_id, price)`

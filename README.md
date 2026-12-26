@@ -134,6 +134,35 @@ Generates `evals/results.json` and `evals/report.md`.
 
 ---
 
+## Feature Status
+
+| Requirement | Status | Details |
+| --- | --- | --- |
+| **M1** Auth & profile | Done | Signup/login with Argon2, diet (`veg`, `jain`, `eggetarian`, `nonveg`), allergens, budget, city/address; per-user isolation |
+| **M2** Commerce API | Done | Search with cuisine/veg/price/rating/spice/ETA filters, overnight IST hours, closed-restaurant refusal, simulator lifecycle |
+| **M3** MCP server (`/mcp`) | Done | Official `mcp` Python SDK 2.x Streamable HTTP, 8 typed tools, revocable SHA-256 bearer tokens, atomic single-use confirmation IDs |
+| **M4** Genie agent | Done | LangGraph over real HTTP MCP client, multi-turn edits, 1 clarifying question, preview-before-yes, Postgres-persisted `chat_threads` |
+| **M5** Guardrails in code | Done | `check_dish` at all 4 sites, fail-closed allergens/diets, monotonic constraints, >₹2,000 `RECONFIRM_REQUIRED`, prompt-injection descriptions stripped |
+| **M6** Evals | Done | Multi-turn `evals/run.py` on 25 brief intents; real numbers below |
+| **G1** Streaming + tool trace | Done | POST SSE via `fetch()` with collapsible tool-call rows |
+| **G2** Preference memory | Done | Last 3 non-cancelled orders injected into Genie prompt |
+| **G3** Live order tracking in chat | Done | Live SSE order-status cards pushed into chat with `Last-Event-ID`/`since_id` replay |
+| **Bonus** Hinglish | Done | Prompt + Hinglish yes-words (`haan`, `order kar do`, `kardo`, `hanji`, etc.) |
+| **Bonus** Group orders | Done | Public `/group/{share_token}` link for friends (no login), host guardrails enforced, atomic `mode="set"` merge |
+| **Bonus** Voice ordering | Partial | Speech-in (Web Speech API `SpeechRecognition`) implemented; speech-out not yet added |
+
+### Test Logins & Automated Access
+- **Interactive web app:** Click **Create account** on the login screen (no pre-seeded passwords are committed).
+- **Automated tests / MCP clients:** Use `POST /api/eval/token` (documented below) to mint a fresh isolated user token for any diet/allergen/city/budget profile.
+
+---
+
+## AI Usage Log
+
+This project was built with AI coding assistance (Antigravity / Gemini) for scaffolding the FastAPI/React structure, implementing the service layer and Alembic migrations, debugging real issues (Gemini `400 INVALID_ARGUMENT` turn-order sanitization, `replace_cart` rollback atomicity, group-order merge double-click race), writing `pytest` / concurrency / MCP verification scripts, and drafting documentation. All code was verified end to end against Neon Postgres, the live MCP Streamable HTTP server, and the 25-intent eval suite.
+
+---
+
 ## Docker
 ```bash
 docker compose up --build

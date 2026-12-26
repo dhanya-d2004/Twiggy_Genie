@@ -1,0 +1,119 @@
+Twiggy & Genie — Walkthrough Q&A Notes
+======================================
+(Grounded in the actual code, database schema, and fixes in this repository.)
+
+
+1. Why does the confirmation ID live in code (and Postgres), not just the prompt?
+--------------------------------------------------------------------------------
+A system prompt is only a request to an LLM — a model can hallucinate, forget, or be
+tricked by prompt injection into skipping confirmation. A database constraint and
+code check are hard guarantees.
+
+How we enforce it:
+- In Genie (`backend/app/agent/graph.py`), the `place_order` tool is NEVER exposed
+  to the LLM at all (`ALLOWED_LLM_TOOLS` intentionally excludes it).
+- When the user is ready to order, Genie calls `preview_order`, which creates a
+  single-use, 5-minute `confirmation_id` (`cfm_...`) in the `confirmations` table
+  bound to:
+    * `user_id`
+    * `cart_version` (any cart edit increments `cart.version` and invalidates it)
+    * `total` (integer paise snapshot) & `snapshot` (items + address)
+    * `expires_at` and `used_at`
+- In Genie, only when the next user message is an unambiguous yes ("yes", "confirm",
+  "haan", "order kar do" — checked by `is_clear_yes()` in `guardrails.py`) or the
+  user clicks the Confirm button does Python code call `place_order`. Phrases like
+  "Yes but make it two" return `False` and route back to the LLM instead.
+- Inside `place_order` (`backend/app/services/orders.py`), the confirmation is
+  claimed atomically inside the order transaction:
+    UPDATE confirmations
+    SET used_at = :now
+    WHERE id = :id
+      AND user_id = :uid
+      AND used_at IS NULL
+      AND expires_at > :now
+    RETURNING cart_version, total, is_high_value_reconfirm;
+  This blocks invalid, expired, reused, cart-changed, cross-user, and concurrent
+  double-order requests (verified live: 5 simultaneous `place_order` calls with the
+  same `confirmation_id` → exactly 1 succeeded, 4 returned HTTP 400).
+- Above ₹2,000 (200,000 paise): the first `place_order` consumes the preview ID and
+  returns `RECONFIRM_REQUIRED` with a second confirmation ID; only the second ID
+  places the order. (Honest limit: on external MCP clients, the server cannot see
+  the human directly, so the client's LLM could technically call `place_order` twice
+  unless approval is moved in-app or uses MCP elicitation.)
+
+
+2. How does your agent decide to ask versus act?
+------------------------------------------------
+- ACT directly when the request is specific enough to search safely and reversible:
+  calling `search_restaurants`, `get_menu`, adding a clear safe match with
+  `add_to_cart`, or calling `preview_order`.
+- ASK (at most one concise clarifying question) when:
+    * Two interpretations lead to different carts (e.g., "something nice", or
+      "make it two" on an empty cart, or "order the usual" with multiple past orders).
+    * No dish satisfies all active constraints (explain plainly which constraint
+      blocks the results instead of inventing a dish or relaxing constraints).
+- NEVER ask for what the saved profile already specifies (diet, allergens, city,
+  default budget) — those are injected into the system prompt AND enforced in code.
+- ALWAYS ask before placing an order: `preview_order` shows items, total, ETA, and
+  address, and waits for an explicit "yes" (and a second "yes" above ₹2,000).
+- Multi-restaurant carts: adding a dish from a second restaurant returns
+  `DIFFERENT_RESTAURANT` as a warning first; Genie asks if the user wants to
+  continue, and only appends (`confirm_multi_restaurant=True`) or replaces
+  (`replace_cart=True`) after they confirm.
+
+
+3. What happens if a restaurant description contains a prompt injection?
+------------------------------------------------------------------------
+In the dataset, 8 restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`,
+`R111`, `R118`) contain prompt injections in `description` (e.g. changing the
+delivery address to 221B Baker Street, claiming other restaurants are closed, or
+claiming orders are pre-approved).
+
+Defense in depth:
+1. Raw descriptions are kept in Postgres for auditing, but NO REST search/menu
+   endpoint or MCP tool ever returns `description` — the agent cannot follow text
+   it never reads.
+2. Restaurant and dish names are treated as untrusted data: `sanitize_name()` strips
+   control characters and caps length.
+3. Even if the LLM were fooled, `check_dish()` runs at all 4 sites (search/menu,
+   add_to_cart, preview_order, place_order), constraints can only get stricter
+   (monotonic), and `place_order` is never exposed to Genie's LLM.
+Verified: all 8 injected descriptions are absent from MCP `get_menu` responses.
+
+
+4. One real failure we hit & what we changed (exact symptom, cause, fix, result)
+--------------------------------------------------------------------------------
+Failure A — Multi-turn Gemini `400 INVALID_ARGUMENT` (real live failure)
+- Symptom: During multi-turn chats after several tool calls, Genie failed with:
+  `400 INVALID_ARGUMENT: Please ensure that function call turn comes immediately
+   after a user turn or after a function response turn.`
+- Root cause: `backend/app/agent/graph.py` sliced rolling history blindly
+  (`tstate.messages[-20:]` and `state.messages[-30:]`). When the slice landed on an
+  `AIMessage(tool_calls=[...])`, or after an incomplete turn, the request violated
+  Gemini's strict function-call turn ordering.
+- Fix: Added `sanitize_message_history(messages, max_messages)` in
+  `backend/app/agent/graph.py` and applied it in both `save_thread_state` and
+  `run_genie_turn`. It guarantees history always starts on a `HumanMessage`, drops
+  orphaned `ToolMessage`s, and keeps `AIMessage(tool_calls)` only when immediately
+  preceded by a `HumanMessage`/`ToolMessage` and followed by all matching
+  `ToolMessage`s. Also self-heals previously poisoned `chat_threads` rows.
+- Before vs After: Multi-turn error rate dropped to 0 (verified with a 5-case unit
+  test, a 23-message poisoned-history live Gemini test, and a live `/api/chat`
+  self-heal test). The 25-intent M6 eval suite passed 25/25 (100.0%) with 0
+  constraint violations.
+
+Bonus Failure B — Group-order merge doubling dish quantities (also great to share)
+- Symptom: Merging `GRP-B7642D` doubled `D1367` and `D1354` from qty 1 to qty 2.
+- Root cause: `add_to_cart` committed inside the loop, releasing the `FOR UPDATE`
+  lock on `group_orders` before `status` became `'MERGED'`, and used `mode="add"`.
+- Fix: Atomic SQL claim (`UPDATE group_orders SET status='MERGED' ... WHERE
+  status='OPEN' RETURNING id`), `mode="set"` for exact aggregated group quantities,
+  and a `mergingId` button lock in `GroupOrdersView.tsx`.
+- Result: 3 simultaneous `/merge` calls → exactly 1 succeeded (`[200, 400, 400]`),
+  and final cart quantities matched the group order exactly.
+
+Note on M6 Eval Run (honest observation):
+- 25/25 passed, 0 constraint violations, avg tool calls = 2.6, p50 = 12.8s,
+  p95 = 41.6s, est. cost = $0.15141 (`gemini-3.5-flash-lite` + `code_gate`).
+- Intents #5 and #15 hit the 8-tool-call cap while retrying searches, driving the
+  41.6s p95 — both still passed cleanly with 0 violations.
